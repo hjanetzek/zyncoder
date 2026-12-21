@@ -34,6 +34,7 @@
 
 #include "zynpot.h"
 #include "zynmidirouter.h"
+#include "zynring.h"
 
 //-----------------------------------------------------------------------------
 // Global variables
@@ -57,6 +58,15 @@ uint8_t event_buffer[JACK_MIDI_BUFFER_SIZE];		// Buffer for processing internal/
 
 jack_client_t * jack_client;
 jack_ringbuffer_t * zynmidi_buffer;
+
+// The step ring (zmop_get_step_ring): what goes to step_out, frame-stamped, for zynseq. Static, so it
+// outlives every reader; written only by jack_process.
+static struct {
+	zynring hdr;
+	zynring_midi ev[ZMOP_STEP_RING_SIZE];
+} step_ring;
+static jack_nframes_t cycle_frame0;		// jack_last_frame_time() of the current cycle
+static int step_ring_tap;				// the step ring has a reader in the current cycle
 
 //-----------------------------------------------------------------------------
 // Library Initialization
@@ -381,6 +391,8 @@ int zmip_init(int iz, char *name, uint32_t flags) {
 	zmips[iz].event_count = 0;
 	zmips[iz].flags = flags;
 	zmips[iz].ui_midi_chans = 0;
+	zmips[iz].mpe_lower = 0;
+	zmips[iz].mpe_upper = 0;
 	memset(zmips[iz].last_ctrl_val, 0, 16 * 128);
 	memset(zmips[iz].cc_ui_only, 0, 16 * 128);
 
@@ -545,6 +557,29 @@ int zmip_get_flag_sysex(int iz) {
 	return (zmips[ZMIP_DEV0 + iz].flags & (uint32_t)FLAG_ZMIP_SYSEX) > 0;
 }
 
+// MPE devices: member channels of the lower / upper zone (0 = no zone)
+int zmip_set_mpe_zones(int iz, uint8_t lower_members, uint8_t upper_members) {
+	if (iz < 0 || iz >= MAX_NUM_ZMIPS) {
+		fprintf(stderr, "ZynMidiRouter: Bad input port index (%d).\n", iz);
+		return 0;
+	}
+	if (lower_members > 15 || upper_members > 15 || lower_members + upper_members > 15) {
+		fprintf(stderr, "ZynMidiRouter: Bad MPE zones (%d, %d).\n", lower_members, upper_members);
+		return 0;
+	}
+	zmips[iz].mpe_lower = lower_members;
+	zmips[iz].mpe_upper = upper_members;
+	return 1;
+}
+
+int zmip_get_mpe_zones(int iz) {
+	if (iz < 0 || iz >= MAX_NUM_ZMIPS) {
+		fprintf(stderr, "ZynMidiRouter: Bad input port index (%d).\n", iz);
+		return 0;
+	}
+	return zmips[iz].mpe_lower | (zmips[iz].mpe_upper << 8);
+}
+
 // MIDI chans reserved for UI
 int zmip_set_ui_midi_chans(int iz, uint16_t ui_midi_chans) {
 	if (iz < 0 || iz >= MAX_NUM_ZMIPS) {
@@ -698,6 +733,43 @@ int zmop_get_mod_index() {
 
 int zmop_get_step_index() {
 	return ZMOP_STEP;
+}
+
+void* zmop_get_step_ring() {
+	if (step_ring.hdr.magic != ZYNRING_MAGIC)
+		return NULL;
+	return &step_ring.hdr;
+}
+
+int zmop_get_step_ring_info(uint32_t* pushed, uint32_t* dropped) {
+	if (pushed)
+		*pushed = __atomic_load_n(&step_ring.hdr.pushed, __ATOMIC_RELAXED);
+	if (dropped)
+		*dropped = __atomic_load_n(&step_ring.hdr.dropped, __ATOMIC_RELAXED);
+	return step_ring.hdr.magic == ZYNRING_MAGIC && zynring_has_reader(&step_ring.hdr);
+}
+
+// An event to the step ring at its frame. zmip: the source input (ZYNRING_MIDI_NO_ZMIP for none).
+// SysEx doesn't go there (step_out drops it).
+static void step_ring_push(jack_midi_event_t *ev, int izmip) {
+	if (ev->size < 1 || ev->buffer[0] == SYSTEM_EXCLUSIVE)
+		return;
+	uint8_t flags = 0;
+	if (izmip >= 0 && izmip < MAX_NUM_ZMIPS) {
+		struct zmip_st *zmip = zmips + izmip;
+		if (zmip->mpe_lower || zmip->mpe_upper) {
+			flags |= ZYNRING_MIDI_MPE;
+			uint8_t status = ev->buffer[0];
+			if (status < SYSTEM_EXCLUSIVE) {
+				uint8_t chan = status & 0x0F;
+				if ((zmip->mpe_lower && chan == 0) || (zmip->mpe_upper && chan == 15))
+					flags |= ZYNRING_MIDI_MASTER;
+			}
+		}
+	} else {
+		izmip = ZYNRING_MIDI_NO_ZMIP;
+	}
+	zynring_midi_push(&step_ring.hdr, cycle_frame0 + ev->time, (uint8_t)izmip, flags, ev->buffer, ev->size);
 }
 
 // Flags management
@@ -1299,6 +1371,11 @@ int init_jack_midi(char *name) {
 	}
 	// ZMIP_CTRL is not routed to any output port, only captured by Zynthian UI
 
+	// The step ring, before the process callback runs, once: it lives as long as the library, so a reader
+	// attached stays attached when the router is started again (end_zyncore, init_zyncore)
+	if (step_ring.hdr.magic != ZYNRING_MAGIC)
+		zynring_init(&step_ring.hdr, ZMOP_STEP_RING_SIZE, sizeof(zynring_midi));
+
 	// Init Jack Process
 	jack_set_port_connect_callback(jack_client, jack_connect_cb, 0);
 	jack_set_process_callback(jack_client, jack_process, 0);
@@ -1406,6 +1483,10 @@ void populate_zmip_event(struct zmip_st * zmip) {
 //-----------------------------------------------------
 
 int jack_process(jack_nframes_t nframes, void *arg) {
+
+	// The step ring's frames are this cycle's start + the event's offset
+	cycle_frame0 = jack_last_frame_time(jack_client);
+	step_ring_tap = zynring_has_reader(&step_ring.hdr);
 
 	// Initialise zmops (MIDI output structures)
 	struct zmop_st * zmop;
@@ -1634,8 +1715,9 @@ int jack_process(jack_nframes_t nframes, void *arg) {
 			zmop = zmops + izmop;
 
 			// Don't waste CPU cycles with unconnected output ports. Nobody is listening there!!
-			// Do not send to unrouted output ports
-			if (zmop->n_connections == 0 || !zmop->route_from_zmips[izmip])
+			// (step_out also feeds the step ring while it has a reader.) Do not send to unrouted output ports
+			int tapped = izmop == ZMOP_STEP && step_ring_tap;
+			if ((zmop->n_connections == 0 && !tapped) || !zmop->route_from_zmips[izmip])
 				continue;
 
 			// Channel messages ...
@@ -1738,8 +1820,11 @@ int jack_process(jack_nframes_t nframes, void *arg) {
 				else
 					pedal_sent[pedal] &= ~(1 << izmop);
 
-			// Add processed event to MIDI output port buffer
-			zmop_push_event(zmop, ev);
+			// Add processed event to the step ring (ZMOP_STEP doesn't transform events) and to the MIDI output port buffer
+			if (tapped)
+				step_ring_push(ev, izmip);
+			if (zmop->n_connections > 0)
+				zmop_push_event(zmop, ev);
 
 			// Track zmop MIDI activity
 			zmop_midi_activity |= (1 << izmop);
@@ -1763,6 +1848,9 @@ int jack_process(jack_nframes_t nframes, void *arg) {
 			while (1) {
 				populate_midi_event_from_rb(zmop->rbuffer, &ev);
 				if (ev.time==0xFFFFFFFF) break;
+				// zynstep_send_* events to the step ring too
+				if (izmop == ZMOP_STEP && step_ring_tap)
+					step_ring_push(&ev, -1);
 				// Do not send to unconnected output ports
 				if (zmop->n_connections==0)
 					continue;

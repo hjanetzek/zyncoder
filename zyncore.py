@@ -72,6 +72,9 @@ def lib_zyncore_init():
 
 	# Setup return type for some functions
 	#lib_zyncore.get_midi_filter_clone_cc.restype = ndpointer(dtype=c_ubyte, shape=(128,))
+	# The step ring's address: a pointer (the default int would cut it on 64-bit)
+	lib_zyncore.zmop_get_step_ring.restype = c_void_p
+	lib_zyncore.zmop_get_step_ring_info.argtypes = [POINTER(c_uint32), POINTER(c_uint32)]
 
 	#raise Exception("Failed to initialise zyncontrol", 1)
 	#raise Exception("Failed to initialise zynmidirouter", 2)

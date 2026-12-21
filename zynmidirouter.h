@@ -203,6 +203,8 @@ struct zmip_st {
 
 	uint8_t last_ctrl_val[16][128];			// Last CC value tracked for each CC x 16 chans
 	uint8_t cc_ui_only[16][128];			// CCs (chan x cc) captured for UI but not routed to zmops (0 = routed, 1 = UI only)
+	uint8_t mpe_lower;						// An MPE device: member channels of its lower zone (master channel 1), 0 for none
+	uint8_t mpe_upper;						// An MPE device: member channels of its upper zone (master channel 16), 0 for none
 };
 
 // MIDI Input port (ZMIPs) management
@@ -226,6 +228,11 @@ int zmip_set_flag_system_rt(int iz, uint8_t flag);
 int zmip_get_flag_system_rt(int iz);
 int zmip_set_flag_sysex(int iz, uint8_t flag);
 int zmip_get_flag_sysex(int iz);
+
+// MPE devices: the member channels of a zone (0..15, 0 = no zone). They only mark the input's
+// events in the step ring (zmop_get_step_ring: ZYNRING_MIDI_MPE, ZYNRING_MIDI_MASTER); the routing is unchanged
+int zmip_set_mpe_zones(int iz, uint8_t lower_members, uint8_t upper_members);
+int zmip_get_mpe_zones(int iz);	// lower_members | upper_members << 8
 
 // MIDI chans reserved for UI
 int zmip_set_ui_midi_chans(int iz, uint16_t ui_midi_chans);
@@ -336,6 +343,15 @@ int zmop_get_num_chains();
 int zmop_get_num_devs();
 int zmop_get_mod_index();
 int zmop_get_step_index();
+
+// The step ring: every event the router sends to step_out (ZMOP_STEP), also while step_out is
+// unconnected, as frame-stamped records (zynring.h, zynring_midi) for zynseq's recording, step
+// entry and song select. Written only while a reader is attached (zynring_attach). A static ring that
+// lives as long as the library: the address of its header (zynring*), NULL before init_jack_midi.
+#define ZMOP_STEP_RING_SIZE 1024
+void* zmop_get_step_ring();
+// The ring's counters: records pushed and dropped (full). Returns 1 while a reader is attached, else 0
+int zmop_get_step_ring_info(uint32_t* pushed, uint32_t* dropped);
 
 // Flag management
 int zmop_set_flags(int iz, uint32_t flags);
