@@ -349,25 +349,30 @@ int zmop_get_mod_index();
 int zmop_get_step_index();
 
 // The step ring: every event the router sends to step_out (ZMOP_STEP), also while step_out is
-// unconnected, as frame-stamped records (zynring.h, zynring_midi) for zynseq's recording, step
-// entry and song select. Written only while a reader is attached (zynring_attach). A static ring that
-// lives as long as the library: the address of its header (zynring*), NULL before init_jack_midi.
+// unconnected, as frame-stamped records (zynring.h v2, zynring_midi: zmop ZMOP_STEP, the source zmip, channel
+// and key, the MPE flags; ids 0 for now) for zynseq's recording, step entry and song select. Written only while
+// a reader's cursor is live (zynring_claim); the router runs the ring's watchdog every cycle (a cursor stalled
+// for 1 s is evicted: zynring_resume). A static ring that lives as long as the library: the address of its
+// header (zynring*), NULL before init_jack_midi.
 #define ZMOP_STEP_RING_SIZE 1024
 void* zmop_get_step_ring();
-// The ring's counters: records pushed and dropped (full). Returns 1 while a reader is attached, else 0
+// The ring's counters: records pushed and dropped (full). Returns 1 while a reader's cursor is live, else 0
 int zmop_get_step_ring_info(uint32_t* pushed, uint32_t* dropped);
 
 // The output rings: per chain zmop (ZMOP_CH0..ZMOP_MOD), every event the router writes to the zmop's JACK
 // output, as it goes there (after the zmop's filters, channel translation, note range, transpose and tuning),
 // as frame-stamped records (zynring.h, zynring_midi) with the source input (zmip, ZYNRING_MIDI_NO_ZMIP for
 // the zmop's direct sends) and its MPE flags, for zynsmf's recording (an input's recording offset needs the
-// source). Written only while a reader is attached (zynring_attach), then also while the port is
-// unconnected; without a reader nothing changes. SysEx doesn't go there. Static rings that live as long as
-// the library: the address of a ring's header (zynring*), NULL for another zmop or before init_jack_midi.
+// source), the zmop, the channel and key before channel translation and transposition (src_chan, src_key)
+// and ids 0 for now (the tuning bend: ZYNRING_MIDI_DERIVED). Written only while a reader's cursor is live
+// (zynring_claim; up to ZYNRING_READERS readers per ring), then also while the port is unconnected; without a
+// reader nothing changes. The watchdog as for the step ring. SysEx doesn't go there. Static rings that live
+// as long as the library: the address of a ring's header (zynring*), NULL for another zmop or before
+// init_jack_midi.
 #define ZMOP_OUT_RING_SIZE 1024
 #define NUM_ZMOP_OUT_RINGS NUM_ZMOP_CHAINS
 void* zmop_get_out_ring(int iz);
-// A ring's counters: records pushed and dropped (full). Returns 1 while a reader is attached, 0 if not, -1
+// A ring's counters: records pushed and dropped (full). Returns 1 while a reader's cursor is live, 0 if not, -1
 // for a zmop without an output ring
 int zmop_get_out_ring_info(int iz, uint32_t* pushed, uint32_t* dropped);
 

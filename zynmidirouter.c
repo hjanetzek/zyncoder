@@ -53,16 +53,17 @@ uint8_t reassert_pedal = 0;				// 1 to reassert pedal CC when switching active c
 midi_filter_t midi_filter;
 struct zmip_st zmips[MAX_NUM_ZMIPS];
 struct zmop_st zmops[MAX_NUM_ZMOPS];
-static void zmop_push_event_tr(struct zmop_st * zmop, jack_midi_event_t * ev, int translate, zynring * ring, int izmip, int jack_out);
+static void zmop_push_event_tr(struct zmop_st * zmop, jack_midi_event_t * ev, int translate, zynring * ring, int izmip, int izmop, uint8_t src_chan, int jack_out);
 
 uint8_t event_buffer[JACK_MIDI_BUFFER_SIZE];		// Buffer for processing internal/direct MIDI events
 
 jack_client_t * jack_client;
 jack_ringbuffer_t * zynmidi_buffer;
 
-// The router's rings' record: one type for the step ring and the output rings (zynring.h). A new record
+// The router's rings' record: one type for the step ring and the output rings (zynring.h v2). A new record
 // (another struct, a ZYNRING_VERSION bump) changes this typedef and zmop_ring_push(), nothing else here
 typedef zynring_midi zmop_ring_record;
+#define ZMOP_RING_STALL_SECONDS 1		// the rings' watchdog: a reader's cursor stalled that long is evicted
 
 // The step ring (zmop_get_step_ring): what goes to step_out, frame-stamped, for zynseq. Static, so it
 // outlives every reader; written only by jack_process.
@@ -71,7 +72,7 @@ static struct {
 	zmop_ring_record ev[ZMOP_STEP_RING_SIZE];
 } step_ring;
 // The output rings (zmop_get_out_ring): what goes to each chain zmop's JACK output, frame-stamped, with the
-// source zmip. Static as the step ring (the pages of a ring no reader ever attached to aren't touched)
+// source zmip. Static as the step ring (the pages of a ring no reader ever claimed a cursor of aren't touched)
 static struct {
 	zynring hdr;
 	zmop_ring_record ev[ZMOP_OUT_RING_SIZE];
@@ -79,6 +80,7 @@ static struct {
 static jack_nframes_t cycle_frame0;		// jack_last_frame_time() of the current cycle
 static int step_ring_tap;				// the step ring has a reader in the current cycle
 static uint32_t out_ring_tap;			// bit izmop: the zmop's output ring has a reader in the current cycle
+static jack_nframes_t ring_stall_nframes;	// the period the rings' watchdog limit was set for
 
 //-----------------------------------------------------------------------------
 // Library Initialization
@@ -790,11 +792,13 @@ static inline int zmip_mpe_zone_chan(const struct zmip_st *zmip, uint8_t chan) {
 }
 
 // An event to one of the router's rings (the step ring, an output ring) at its frame. zmip: the source input
-// (< 0 for none: ZYNRING_MIDI_NO_ZMIP). SysEx doesn't go there (step_out drops it, a record holds 8 bytes).
-static void zmop_ring_push(zynring *ring, jack_midi_event_t *ev, int izmip) {
+// (< 0 for none: ZYNRING_MIDI_NO_ZMIP); izmop: the output; src_chan, src_key: the channel and key before channel
+// translation and transposition (ZYNRING_MIDI_NONE: none); flags: ZYNRING_MIDI_DERIVED etc. (the MPE flags are
+// added here). SysEx doesn't go there (step_out drops it, a record holds 8 bytes). Ids: 0 (a later step)
+static void zmop_ring_push(zynring *ring, jack_midi_event_t *ev, int izmip, int izmop, uint8_t src_chan, uint8_t src_key,
+						   uint8_t flags) {
 	if (ev->size < 1 || ev->buffer[0] == SYSTEM_EXCLUSIVE)
 		return;
-	uint8_t flags = 0;
 	if (izmip >= 0 && izmip < MAX_NUM_ZMIPS) {
 		struct zmip_st *zmip = zmips + izmip;
 		if (zmip->mpe_lower || zmip->mpe_upper) {
@@ -809,7 +813,34 @@ static void zmop_ring_push(zynring *ring, jack_midi_event_t *ev, int izmip) {
 	} else {
 		izmip = ZYNRING_MIDI_NO_ZMIP;
 	}
-	zynring_midi_push(ring, cycle_frame0 + ev->time, (uint8_t)izmip, flags, ev->buffer, ev->size);
+	zynring_midi_meta meta = {
+		cycle_frame0 + ev->time, 0, 0, (uint8_t)izmip,
+		izmop >= 0 && izmop < MAX_NUM_ZMOPS ? (uint8_t)izmop : ZYNRING_MIDI_NO_ZMOP, flags, src_chan, src_key};
+	zynring_midi_push(ring, &meta, ev->buffer, ev->size);
+}
+
+// The source channel and key of an event as it is (no translation or transpose yet): ZYNRING_MIDI_NONE if none
+static inline uint8_t ev_src_chan(const jack_midi_event_t *ev) {
+	return ev->size >= 1 && ev->buffer[0] < SYSTEM_EXCLUSIVE ? (ev->buffer[0] & 0x0F) : ZYNRING_MIDI_NONE;
+}
+
+static inline uint8_t ev_src_key(const jack_midi_event_t *ev) {
+	if (ev->size < 2)
+		return ZYNRING_MIDI_NONE;
+	uint8_t type = ev->buffer[0] >> 4;
+	return type == NOTE_OFF || type == NOTE_ON || type == KEY_PRESS ? ev->buffer[1] & 0x7F : ZYNRING_MIDI_NONE;
+}
+
+// The rings' watchdog limit: ZMOP_RING_STALL_SECONDS in periods of nframes
+static void set_ring_stall_cycles(jack_nframes_t nframes) {
+	jack_nframes_t rate = jack_client ? jack_get_sample_rate(jack_client) : 48000;
+	uint32_t cycles = nframes ? (uint32_t)(ZMOP_RING_STALL_SECONDS * rate / nframes) : ZYNRING_STALL_CYCLES;
+	if (cycles < 8)
+		cycles = 8;
+	zynring_set_stall_cycles(&step_ring.hdr, cycles);
+	for (int i = 0; i < NUM_ZMOP_OUT_RINGS; ++i)
+		zynring_set_stall_cycles(&out_rings[i].hdr, cycles);
+	ring_stall_nframes = nframes;
 }
 
 // Flags management
@@ -1430,8 +1461,8 @@ int init_jack_midi(char *name) {
 	}
 	// ZMIP_CTRL is not routed to any output port, only captured by Zynthian UI
 
-	// The step ring, before the process callback runs, once: it lives as long as the library, so a reader
-	// attached stays attached when the router is started again (end_zyncore, init_zyncore)
+	// The step ring, before the process callback runs, once: it lives as long as the library, so a reader's
+	// cursor stays claimed when the router is started again (end_zyncore, init_zyncore)
 	if (step_ring.hdr.magic != ZYNRING_MAGIC)
 		zynring_init(&step_ring.hdr, ZMOP_STEP_RING_SIZE, sizeof(zmop_ring_record));
 	for (i = 0; i < NUM_ZMOP_OUT_RINGS; i++) {
@@ -1549,11 +1580,22 @@ int jack_process(jack_nframes_t nframes, void *arg) {
 
 	// The step ring's frames are this cycle's start + the event's offset
 	cycle_frame0 = jack_last_frame_time(jack_client);
-	step_ring_tap = zynring_has_reader(&step_ring.hdr);
+	// The rings' watchdog (a reader that stopped releasing records for ZMOP_RING_STALL_SECONDS is evicted), then
+	// which rings have a live reader this cycle
+	if (nframes != ring_stall_nframes)
+		set_ring_stall_cycles(nframes);
+	step_ring_tap = 0;
+	if (zynring_has_reader(&step_ring.hdr)) {
+		zynring_watchdog(&step_ring.hdr);
+		step_ring_tap = zynring_has_reader(&step_ring.hdr);
+	}
 	out_ring_tap = 0;
 	for (int i = 0; i < NUM_ZMOP_OUT_RINGS; ++i) {
-		if (zynring_has_reader(&out_rings[i].hdr))
-			out_ring_tap |= 1u << i;
+		if (zynring_has_reader(&out_rings[i].hdr)) {
+			zynring_watchdog(&out_rings[i].hdr);
+			if (zynring_has_reader(&out_rings[i].hdr))
+				out_ring_tap |= 1u << i;
+		}
 	}
 
 	// Initialise zmops (MIDI output structures)
@@ -1901,10 +1943,13 @@ int jack_process(jack_nframes_t nframes, void *arg) {
 
 			// Add processed event to the step ring (ZMOP_STEP doesn't transform events) and to the MIDI output port buffer
 			// (the output ring takes what goes to the JACK output, after zmop_push_event_tr's transforms)
+			// (the source channel: before the active chain's translation above, event_b0)
 			if (tapped)
-				zmop_ring_push(&step_ring.hdr, ev, izmip);
+				zmop_ring_push(&step_ring.hdr, ev, izmip, izmop, event_type < SYSTEM_EXCLUSIVE ? (event_b0 & 0x0F) : ZYNRING_MIDI_NONE,
+							   ev_src_key(ev), 0);
 			if (zmop->n_connections > 0 || out_ring || izmop < NUM_ZMOP_CHAINS)
-				zmop_push_event_tr(zmop, ev, !chans_all, out_ring, izmip, zmop->n_connections > 0);
+				zmop_push_event_tr(zmop, ev, !chans_all, out_ring, izmip, izmop,
+								   event_type < SYSTEM_EXCLUSIVE ? (event_b0 & 0x0F) : ZYNRING_MIDI_NONE, zmop->n_connections > 0);
 
 			// Track zmop MIDI activity
 			zmop_midi_activity |= (1 << izmop);
@@ -1930,9 +1975,9 @@ int jack_process(jack_nframes_t nframes, void *arg) {
 				if (ev.time==0xFFFFFFFF) break;
 				// zynstep_send_* events to the step ring too, a chain zmop's direct events to its output ring
 				if (izmop == ZMOP_STEP && step_ring_tap)
-					zmop_ring_push(&step_ring.hdr, &ev, -1);
+					zmop_ring_push(&step_ring.hdr, &ev, -1, izmop, ev_src_chan(&ev), ev_src_key(&ev), 0);
 				if (izmop < NUM_ZMOP_OUT_RINGS && (out_ring_tap & (1u << izmop)))
-					zmop_ring_push(&out_rings[izmop].hdr, &ev, -1);
+					zmop_ring_push(&out_rings[izmop].hdr, &ev, -1, izmop, ev_src_chan(&ev), ev_src_key(&ev), 0);
 				// Do not send to unconnected output ports
 				if (zmop->n_connections==0)
 					continue;
@@ -1948,19 +1993,22 @@ int jack_process(jack_nframes_t nframes, void *arg) {
 //	zmop: Pointer to the zmop describing the MIDI output
 //	ev: Pointer to a valid jack midi event
 void zmop_push_event(struct zmop_st * zmop, jack_midi_event_t * ev) {
-	zmop_push_event_tr(zmop, ev, 1, NULL, -1, 1);
+	zmop_push_event_tr(zmop, ev, 1, NULL, -1, -1, ev_src_chan(ev), 1);
 }
 
 // translate: 0 for a route on all channels (route_chans_all): the event's channel stays. ring: the zmop's
-// output ring while it has a reader (else NULL): it gets what goes to the JACK output, from izmip. jack_out: write
+// output ring while it has a reader (else NULL): it gets what goes to the JACK output, from izmip to izmop, with
+// src_chan (the channel at the source, before any translation) and the key before transposition. jack_out: write
 // the JACK output (0 while the port has no connections: the zmop's tracking still runs)
-static void zmop_push_event_tr(struct zmop_st * zmop, jack_midi_event_t * ev, int translate, zynring * ring, int izmip, int jack_out) {
+static void zmop_push_event_tr(struct zmop_st * zmop, jack_midi_event_t * ev, int translate, zynring * ring, int izmip, int izmop,
+							   uint8_t src_chan, int jack_out) {
 	if (!zmop)
 		return;
 
 	uint8_t event_type = ev->buffer[0] >> 4;
 	uint8_t event_chan = ev->buffer[0] & 0x0F;
 	int event_num = -1;
+	uint8_t src_key = ring ? ev_src_key(ev) : ZYNRING_MIDI_NONE;
 
 	if ((zmop->flags & FLAG_ZMOP_NOTERANGE) && (event_type == NOTE_OFF || event_type == NOTE_ON)) {
 		// Note-range & Transpose Note-on/off messages
@@ -2030,14 +2078,14 @@ static void zmop_push_event_tr(struct zmop_st * zmop, jack_midi_event_t * ev, in
 
 	// Add core event to output
 	if (ring)
-		zmop_ring_push(ring, ev, izmip);
+		zmop_ring_push(ring, ev, izmip, izmop, src_chan, src_key, 0);
 	if (jack_out && jack_midi_event_write(zmop->buffer, ev->time, ev->buffer, ev->size))
 		fprintf(stderr, "ZynMidiRouter: Error writing jack midi output event!\n");
 
 	// Add tuning event to output
 	if (xev.size > 0) {
 		if (ring)
-			zmop_ring_push(ring, &xev, izmip);
+			zmop_ring_push(ring, &xev, izmip, izmop, src_chan, ZYNRING_MIDI_NONE, ZYNRING_MIDI_DERIVED);
 		if (jack_out && jack_midi_event_write(zmop->buffer, xev.time, xev.buffer, ev->size))
 			fprintf(stderr, "ZynMidiRouter: Error writing jack midi output event!\n");
 	}
