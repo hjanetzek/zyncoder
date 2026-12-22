@@ -188,6 +188,14 @@ void reset_midi_filter_cc_map();
 #define ZMIP_INT_FLAGS (FLAG_ZMIP_UI|FLAG_ZMIP_FILTER|FLAG_ZMIP_DIRECTIN)
 #define ZMIP_UI_FLAGS (FLAG_ZMIP_DIRECTIN)
 
+// The note ids the router gives live input (the note-ids design §2.2, origin ZYNRING_ID_ROUTER): per input and
+// channel, its sounding notes in note-on order, keyed by the key as it arrives (before any zmop's transposition)
+#define ZMIP_NOTES 16
+struct zmip_note_st {
+	uint32_t id;
+	uint8_t key;
+};
+
 // Structure describing a MIDI input
 struct zmip_st {
 	jack_port_t *jport;				// jack midi port
@@ -212,6 +220,16 @@ struct zmip_st {
 	uint32_t event_parent;
 	uint8_t ring_event;						// 1: the current event came from the ring
 	uint8_t ring_buf[8];
+
+	// Live input's note ids (not ZMIP_STEP's: zynseq's come with its events): a note-on gets a new id, a note-off
+	// takes the oldest sounding id of its key (FIFO, Q4), poly pressure the newest; an MPE device's member channel
+	// messages the newest of their channel. Full: the oldest is forgotten (its note-off then has no id).
+	// Layout: per channel the sounding notes in note-on order (notes[chan][0..n_notes[chan]-1], oldest first), so
+	// a channel's newest note (id and key) is notes[chan][n_notes[chan] - 1] and how many sound n_notes[chan]: an
+	// O(1) lookup (a later MPE decoding in the router can attribute a member channel's bend, pressure and CC74
+	// to its note id from there); a key's ids are a scan of at most ZMIP_NOTES
+	struct zmip_note_st notes[16][ZMIP_NOTES];
+	uint8_t n_notes[16];
 };
 
 // MIDI Input port (ZMIPs) management
@@ -269,6 +287,15 @@ int zmip_set_step_ring(void* ring);
 // evicted (the router resumed). Returns 1 while the router reads a ring, else 0
 int zmip_get_step_ring_info(uint32_t* read, uint32_t* stale, uint32_t* resumed);
 
+// Live input's note ids (origin ZYNRING_ID_ROUTER, zmip_st.notes): the last id given, and the notes forgotten
+// because an input channel's or a zmop's table was full
+int get_note_id_info(uint32_t* last_id, uint32_t* zmip_overflows, uint32_t* zmop_overflows);
+// An input channel's sounding notes (oldest first): their ids and keys into ids[] / keys[] (max entries), the
+// count. A snapshot from another thread (tests, diagnostics: not synchronised with the process callback)
+int zmip_get_notes(int iz, int chan, uint32_t* ids, uint8_t* keys, int max);
+// A chain zmop's sounding notes (oldest first): ids, keys (before transposition) and the transposes they went out
+// with; the count. A snapshot as zmip_get_notes
+int zmop_get_notes(int iz, uint32_t* ids, uint8_t* keys, int8_t* transposes, int max);
 
 //-----------------------------------------------------------------------------
 // MIDI Output Ports (ZMOPs)
@@ -335,6 +362,18 @@ int zmip_get_step_ring_info(uint32_t* read, uint32_t* stale, uint32_t* resumed);
 #define ZMOP_CHAIN_FLAGS (FLAG_ZMOP_TUNING|FLAG_ZMOP_NOTERANGE|FLAG_ZMOP_DROPSYS|FLAG_ZMOP_CHAN_TRANSFILTER|FLAG_ZMOP_DIRECTOUT)
 //#define ZMOP_CHAIN_FLAGS (FLAG_ZMOP_TUNING|FLAG_ZMOP_NOTERANGE|FLAG_ZMOP_DROPSYSEX|FLAG_ZMOP_CHAN_TRANSFILTER|FLAG_ZMOP_DIRECTOUT)
 
+// A chain zmop's sounding note (zmop_st.notes)
+#define ZMOP_NOTES 64
+struct zmop_note_st {
+	uint32_t id;				// the note's id (0: none, e.g. a stray note-on from a direct send)
+	uint8_t key;				// the key at the zmop's input (before its transposition)
+	uint8_t zmip;				// the source input
+	uint8_t out_chan;			// the channel it went out on (after channel translation)
+	int8_t transpose;			// the zmop's transpose at its note-on
+	int8_t active_chain;		// the active chain then
+	uint8_t reserved[3];
+};
+
 // Structure describing a MIDI output
 struct zmop_st {
 	jack_port_t *jport;				// jack midi port
@@ -353,10 +392,13 @@ struct zmop_st {
 	int8_t transpose_octave;				// Transpose coarse => octave
 	int8_t transpose_semitone;				// Transpose fine => semitone
 
-	uint8_t note_state[128];				// Note state array for managing pressed notes across active chain changes.
-	uint8_t note_zmip[128];					// Zmip from witch the note was pressed (for orphan detection).
-	int8_t note_active_chain[128];			// Chain that was active when each note was pressed (for orphan detection).
-	int8_t note_transpose[128];				// Note transpose array for managing pressed notes across transpose changes.
+	uint8_t note_state[128];				// Notes sounding per key (a count: two inputs may hold a key), for all notes off
+	int8_t note_transpose[128];				// The transpose of each key's last note-on (a note-off no sounding note matches)
+	// The sounding notes (a chain zmop's: note range and transpose), per note id: the transpose each was sent with
+	// (a note-off after a transpose change still ends its note, also one of two same-key notes), the input and
+	// the active chain then (a note-off goes where its note-on went). Full: the oldest is forgotten
+	struct zmop_note_st notes[ZMOP_NOTES];
+	uint8_t n_notes;
 	uint16_t last_pb_val[16];				// Last pitch-bending value. Do we need multi-channel tracking for MPE?
 
 	int n_connections;						// Quantity of jack connections (used for optimisation)
@@ -372,7 +414,7 @@ int zmop_get_step_index();
 
 // The step ring: every event the router sends to step_out (ZMOP_STEP), also while step_out is
 // unconnected, as frame-stamped records (zynring.h v2, zynring_midi: zmop ZMOP_STEP, the source zmip, channel
-// and key, the MPE flags; ids 0 for now) for zynseq's recording, step entry and song select. Written only while
+// and key, the MPE flags, the router's note ids for live input) for zynseq's recording, step entry and song select. Written only while
 // a reader's cursor is live (zynring_claim); the router runs the ring's watchdog every cycle (a cursor stalled
 // for 1 s is evicted: zynring_resume). A static ring that lives as long as the library: the address of its
 // header (zynring*), NULL before init_jack_midi.
@@ -386,7 +428,8 @@ int zmop_get_step_ring_info(uint32_t* pushed, uint32_t* dropped);
 // as frame-stamped records (zynring.h, zynring_midi) with the source input (zmip, ZYNRING_MIDI_NO_ZMIP for
 // the zmop's direct sends) and its MPE flags, for zynsmf's recording (an input's recording offset needs the
 // source), the zmop, the channel and key before channel translation and transposition (src_chan, src_key)
-// and the note's id (zynseq's from its seq ring; the tuning bend: ZYNRING_MIDI_DERIVED with its note's id).
+// and the note's id (zynseq's from its seq ring, the router's for live input; a note-off or poly pressure
+// without one: its sounding note's; the tuning bend: ZYNRING_MIDI_DERIVED with its note's id).
 // Written only while a reader's cursor is live
 // (zynring_claim; up to ZYNRING_READERS readers per ring), then also while the port is unconnected; without a
 // reader nothing changes. The watchdog as for the step ring. SysEx doesn't go there. Static rings that live

@@ -60,6 +60,7 @@ typedef struct {
 	uint8_t src_chan;
 	uint32_t id;
 	uint32_t parent;
+	int8_t active_chain;	// the active chain the event goes by (a note-off: its note-on's)
 } ev_src_t;
 static void zmop_push_event_tr(struct zmop_st * zmop, jack_midi_event_t * ev, int translate, zynring * ring, const ev_src_t * src, int izmop, int jack_out);
 
@@ -98,6 +99,17 @@ static zynring * seq_ring;
 static int seq_cursor = -1;
 static uint32_t seq_idx, seq_end;
 static uint32_t seq_ring_read, seq_ring_stale, seq_ring_resumed;
+
+// A channel of an MPE device's zone (its master or a member channel): the lower zone 0..lower_members, the upper
+// zone 15-upper_members..15
+static inline int zmip_mpe_zone_chan(const struct zmip_st *zmip, uint8_t chan) {
+	return (zmip->mpe_lower && chan <= zmip->mpe_lower) || (zmip->mpe_upper && chan >= 15 - zmip->mpe_upper);
+}
+
+// Live input's note ids (origin ZYNRING_ID_ROUTER): the last one given (the process callback's counter), the notes
+// forgotten from full tables
+static uint32_t router_note_id;
+static uint32_t zmip_note_overflows, zmop_note_overflows;
 
 //-----------------------------------------------------------------------------
 // Library Initialization
@@ -426,6 +438,7 @@ int zmip_init(int iz, char *name, uint32_t flags) {
 	zmips[iz].mpe_upper = 0;
 	memset(zmips[iz].last_ctrl_val, 0, 16 * 128);
 	memset(zmips[iz].cc_ui_only, 0, 16 * 128);
+	memset(zmips[iz].n_notes, 0, sizeof(zmips[iz].n_notes));
 	zmips[iz].event_id = zmips[iz].event_parent = 0;
 	zmips[iz].ring_event = 0;
 
@@ -682,6 +695,150 @@ int zmip_get_step_ring_info(uint32_t* read, uint32_t* stale, uint32_t* resumed) 
 	return __atomic_load_n(&seq_ring, __ATOMIC_RELAXED) != NULL;
 }
 
+int get_note_id_info(uint32_t* last_id, uint32_t* zmip_overflows, uint32_t* zmop_overflows) {
+	if (last_id)
+		*last_id = __atomic_load_n(&router_note_id, __ATOMIC_RELAXED);
+	if (zmip_overflows)
+		*zmip_overflows = __atomic_load_n(&zmip_note_overflows, __ATOMIC_RELAXED);
+	if (zmop_overflows)
+		*zmop_overflows = __atomic_load_n(&zmop_note_overflows, __ATOMIC_RELAXED);
+	return 0;
+}
+
+int zmip_get_notes(int iz, int chan, uint32_t* ids, uint8_t* keys, int max) {
+	if (iz < 0 || iz >= MAX_NUM_ZMIPS || chan < 0 || chan > 15)
+		return -1;
+	int n = zmips[iz].n_notes[chan];
+	for (int i = 0; i < n && i < max; ++i) {
+		if (ids)
+			ids[i] = zmips[iz].notes[chan][i].id;
+		if (keys)
+			keys[i] = zmips[iz].notes[chan][i].key;
+	}
+	return n;
+}
+
+int zmop_get_notes(int iz, uint32_t* ids, uint8_t* keys, int8_t* transposes, int max) {
+	if (iz < 0 || iz >= MAX_NUM_ZMOPS)
+		return -1;
+	int n = zmops[iz].n_notes;
+	for (int i = 0; i < n && i < max; ++i) {
+		if (ids)
+			ids[i] = zmops[iz].notes[i].id;
+		if (keys)
+			keys[i] = zmops[iz].notes[i].key;
+		if (transposes)
+			transposes[i] = zmops[iz].notes[i].transpose;
+	}
+	return n;
+}
+
+// The note id of a live input's event (the process callback's), at the input stage: after the event map, before
+// the zmops (any transposition): a note-on a new id, a note-off its key's oldest (FIFO, Q4; 0 for a stray one),
+// poly pressure its key's newest, an MPE device's member channel bend / pressure / CC its channel's newest note's;
+// all notes off (CC 120, 123) forgets the channel's notes. Other events: 0
+static uint32_t zmip_note_id(struct zmip_st * zmip, uint8_t type, uint8_t chan, uint8_t key, uint8_t vel) {
+	struct zmip_note_st *t = zmip->notes[chan];
+	uint8_t *n = &zmip->n_notes[chan];
+	switch (type) {
+	case NOTE_ON:
+		if (vel) {
+			if (*n >= ZMIP_NOTES) {
+				memmove(t, t + 1, (ZMIP_NOTES - 1) * sizeof(*t));
+				--*n;
+				__atomic_store_n(&zmip_note_overflows, zmip_note_overflows + 1, __ATOMIC_RELAXED);
+			}
+			uint32_t id = zynring_id_next(ZYNRING_ID_ROUTER, router_note_id);
+			__atomic_store_n(&router_note_id, id, __ATOMIC_RELAXED);
+			t[*n].id = id;
+			t[*n].key = key;
+			++*n;
+			return id;
+		}
+		/* fall through: a note-off */
+	case NOTE_OFF:
+		for (int i = 0; i < *n; ++i) {
+			if (t[i].key == key) {
+				uint32_t id = t[i].id;
+				memmove(t + i, t + i + 1, (size_t)(*n - i - 1) * sizeof(*t));
+				--*n;
+				return id;
+			}
+		}
+		return 0;
+	case KEY_PRESS:
+		for (int i = *n - 1; i >= 0; --i)
+			if (t[i].key == key)
+				return t[i].id;
+		return 0;
+	case CTRL_CHANGE:
+		if (key == 120 || key == 123) {
+			*n = 0;
+			return 0;
+		}
+		/* fall through */
+	case PITCH_BEND:
+	case CHAN_PRESS:
+		// (an MPE device's member channel: one note per channel)
+		if (*n && zmip_mpe_zone_chan(zmip, chan) && !(zmip->mpe_lower && chan == 0) && !(zmip->mpe_upper && chan == 15))
+			return t[*n - 1].id;
+		return 0;
+	}
+	return 0;
+}
+
+// A chain zmop's sounding note: the one of id; for id 0 (a note-off without one, e.g. all notes off) the key's
+// oldest from izmip, else the key's oldest from any input. NULL: none
+static struct zmop_note_st * zmop_note_find(struct zmop_st * zmop, uint32_t id, uint8_t key, int izmip) {
+	struct zmop_note_st *any = NULL;
+	for (int i = 0; i < zmop->n_notes; ++i) {
+		struct zmop_note_st *nt = zmop->notes + i;
+		if (id) {
+			if (nt->id == id)
+				return nt;
+			continue;
+		}
+		if (nt->key != key)
+			continue;
+		if (nt->zmip == (uint8_t)izmip)
+			return nt;
+		if (!any)
+			any = nt;
+	}
+	return any;
+}
+
+static void zmop_note_add(struct zmop_st * zmop, uint32_t id, uint8_t key, int izmip, uint8_t out_chan, int8_t transpose,
+						  int8_t active_chain) {
+	if (zmop->n_notes >= ZMOP_NOTES) {
+		memmove(zmop->notes, zmop->notes + 1, (ZMOP_NOTES - 1) * sizeof(zmop->notes[0]));
+		--zmop->n_notes;
+		__atomic_store_n(&zmop_note_overflows, zmop_note_overflows + 1, __ATOMIC_RELAXED);
+	}
+	struct zmop_note_st *nt = zmop->notes + zmop->n_notes++;
+	nt->id = id;
+	nt->key = key;
+	nt->zmip = (uint8_t)izmip;
+	nt->out_chan = out_chan;
+	nt->transpose = transpose;
+	nt->active_chain = active_chain;
+}
+
+static void zmop_note_remove(struct zmop_st * zmop, struct zmop_note_st * nt) {
+	int i = (int)(nt - zmop->notes);
+	memmove(nt, nt + 1, (size_t)(zmop->n_notes - i - 1) * sizeof(*nt));
+	--zmop->n_notes;
+}
+
+// All notes off on an output channel: its sounding notes end
+static void zmop_notes_clear_chan(struct zmop_st * zmop, uint8_t out_chan) {
+	int j = 0;
+	for (int i = 0; i < zmop->n_notes; ++i)
+		if (zmop->notes[i].out_chan != out_chan)
+			zmop->notes[j++] = zmop->notes[i];
+	zmop->n_notes = (uint8_t)j;
+}
+
 int zmip_set_route_chains(int iz, int route) {
 	if (iz < 0 || iz >= MAX_NUM_ZMIPS) {
 		fprintf(stderr, "ZynMidiRouter: Bad input port index (%d).\n", iz);
@@ -724,9 +881,8 @@ int zmop_init(int iz, char *name, uint32_t flags) {
 	zmops[iz].transpose_octave = 0;
 	zmops[iz].transpose_semitone = 0;
 	memset(zmops[iz].note_state, 0, 128);
-	memset(zmops[iz].note_zmip, 0, 128);
-	memset(zmops[iz].note_active_chain, 0, 128);
 	memset(zmops[iz].note_transpose, 0, 128);
+	zmops[iz].n_notes = 0;
 	int i;
 	for (i = 0; i < 16; i++) {
 		zmops[iz].last_pb_val[i] = 8192;
@@ -825,12 +981,6 @@ int zmop_get_out_ring_info(int iz, uint32_t* pushed, uint32_t* dropped) {
 	return ring_info(&out_rings[iz].hdr, pushed, dropped);
 }
 
-
-// A channel of an MPE device's zone (its master or a member channel): the lower zone 0..lower_members, the upper
-// zone 15-upper_members..15
-static inline int zmip_mpe_zone_chan(const struct zmip_st *zmip, uint8_t chan) {
-	return (zmip->mpe_lower && chan <= zmip->mpe_lower) || (zmip->mpe_upper && chan >= 15 - zmip->mpe_upper);
-}
 
 // An event to one of the router's rings (the step ring, an output ring) at its frame. src: the source input
 // (izmip < 0 for none: ZYNRING_MIDI_NO_ZMIP), the channel there (before channel translation and transposition,
@@ -1909,24 +2059,30 @@ int jack_process(jack_nframes_t nframes, void *arg) {
 		int _active_chain = active_chain;
 		// The event's source for the rings: the input, its channel there (before the active chain's and the zmop's
 		// channel translation), the note's id (zynseq's, from the seq ring)
-		// The event's source for the rings: the input, its channel there (before the active chain's and the zmop's
-		// channel translation), the note's id (zynseq's, from the seq ring)
+		// zynseq's ids come with its events (the seq ring); live input's are given here, keyed by the key as it arrives
+		// (before any zmop's transposition)
+		uint32_t ev_id = zmip->ring_event ? zmip->event_id
+										  : (event_type < SYSTEM_EXCLUSIVE ? zmip_note_id(zmip, event_type, event_chan, event_num, event_val) : 0);
+		int ev_note_off = event_type == NOTE_OFF || (event_type == NOTE_ON && event_val == 0);
 		ev_src_t src = {izmip, event_type < SYSTEM_EXCLUSIVE ? (uint8_t)(event_b0 & 0x0F) : ZYNRING_MIDI_NONE,
-						zmip->event_id, zmip->event_parent};
+						ev_id, zmip->ring_event ? zmip->event_parent : 0, (int8_t)active_chain};
 
-		// Note-off => Release pressed notes across active chain changes
-		if (zmip->flags & FLAG_ZMIP_ACTIVE_CHAIN && (event_type == NOTE_OFF || (event_type == NOTE_ON && event_val == 0))) {
+		// Note-off => Release pressed notes across active chain changes: the note (by its id) went to a chain while
+		// another was active
+		if (zmip->flags & FLAG_ZMIP_ACTIVE_CHAIN && ev_note_off) {
 			for (int izmop = 0; izmop < NUM_ZMOP_CHAINS; izmop++) {
 				zmop = zmops + izmop;
-				// If found a matching note-on for this note-off in other chain, started when a different chain was active ...
-				if (izmop != active_chain && zmop->n_connections > 0 && zmop->midi_chan >= 0 && zmop->route_from_zmips[izmip] &&
-					zmop->note_state[event_num] > 0 && zmop->note_zmip[event_num] == izmip && zmop->note_active_chain[event_num] != active_chain) {
+				if (izmop == active_chain || zmop->n_connections == 0 || zmop->midi_chan < 0 || !zmop->route_from_zmips[izmip])
+					continue;
+				const struct zmop_note_st *nt = zmop_note_find(zmop, ev_id, event_num, izmip);
+				if (nt && nt->active_chain != active_chain) {
 					// Process the note-off event with effective active chain = the chain that was active when the note-on was pressed
-					_active_chain = zmop->note_active_chain[event_num];
+					_active_chain = nt->active_chain;
 					break;
 				}
 			}
 		}
+		src.active_chain = (int8_t)_active_chain;
 
 		// Send the processed message to configured output queues
 		for (int izmop = 0; izmop < MAX_NUM_ZMOPS; ++izmop) {
@@ -2013,14 +2169,13 @@ int jack_process(jack_nframes_t nframes, void *arg) {
 				if ((zmop->flags & FLAG_ZMOP_DROPNOTE) && (event_type == NOTE_ON || event_type == NOTE_OFF) && izmip != ZMIP_FAKE_UI)
 					goto zmop_event_processed;
 
-				// Save note state for each zmop
-				if (event_type == NOTE_ON) {
-					zmop->note_state[event_num] = event_val;
-					zmop->note_zmip[event_num] = izmip;
-					zmop->note_active_chain[event_num] = _active_chain;
+				// Save note state for each zmop (notes sounding per key; per note: zmop_push_event_tr)
+				if (event_type == NOTE_ON && event_val) {
+					if (zmop->note_state[event_num] < 0xFF)
+						++zmop->note_state[event_num];
 				}
-				else if (event_type == NOTE_OFF)
-					zmop->note_state[event_num] = 0;
+				else if (ev_note_off && zmop->note_state[event_num])
+					--zmop->note_state[event_num];
 			}
 			// Drop "System messages" if configured in zmop options, except from internal sources (UI)
 			else if ((event_type > SYSTEM_EXCLUSIVE) && (zmop->flags & FLAG_ZMOP_DROPSYS) && izmip != ZMIP_FAKE_UI) {
@@ -2082,7 +2237,7 @@ int jack_process(jack_nframes_t nframes, void *arg) {
 				populate_midi_event_from_rb(zmop->rbuffer, &ev);
 				if (ev.time==0xFFFFFFFF) break;
 				// zynstep_send_* events to the step ring too, a chain zmop's direct events to its output ring
-				ev_src_t dsrc = {-1, ev_src_chan(&ev), 0, 0};
+				ev_src_t dsrc = {-1, ev_src_chan(&ev), 0, 0, (int8_t)active_chain};
 				if (izmop == ZMOP_STEP && step_ring_tap)
 					zmop_ring_push(&step_ring.hdr, &ev, &dsrc, 0, izmop, ev_src_key(&ev), 0);
 				if (izmop < NUM_ZMOP_OUT_RINGS && (out_ring_tap & (1u << izmop)))
@@ -2102,7 +2257,7 @@ int jack_process(jack_nframes_t nframes, void *arg) {
 //	zmop: Pointer to the zmop describing the MIDI output
 //	ev: Pointer to a valid jack midi event
 void zmop_push_event(struct zmop_st * zmop, jack_midi_event_t * ev) {
-	ev_src_t src = {-1, ev_src_chan(ev), 0, 0};
+	ev_src_t src = {-1, ev_src_chan(ev), 0, 0, (int8_t)active_chain};
 	zmop_push_event_tr(zmop, ev, 1, NULL, &src, -1, 1);
 }
 
@@ -2119,29 +2274,38 @@ static void zmop_push_event_tr(struct zmop_st * zmop, jack_midi_event_t * ev, in
 	uint8_t event_chan = ev->buffer[0] & 0x0F;
 	int event_num = -1;
 	uint8_t src_key = ring ? ev_src_key(ev) : ZYNRING_MIDI_NONE;
+	uint32_t id = src->id;
+	int is_on = event_type == NOTE_ON && ev->size >= 3 && ev->buffer[2] > 0;
+	int is_off = event_type == NOTE_OFF || (event_type == NOTE_ON && !is_on);
 
-	if ((zmop->flags & FLAG_ZMOP_NOTERANGE) && (event_type == NOTE_OFF || event_type == NOTE_ON)) {
-		// Note-range & Transpose Note-on/off messages
+	if ((zmop->flags & FLAG_ZMOP_NOTERANGE) && (is_on || is_off || event_type == KEY_PRESS)) {
+		// Note-range & Transpose Note-on/off and poly pressure messages
 		int8_t offset;
 		event_num = ev->buffer[1];
 
-		// Note-off => Send the note-off with the same transpose value that the tracked note-on
-		if (event_type == NOTE_OFF) {
-			// Note-range
-			if (event_num < zmop->note_low || event_num > zmop->note_high)
-				return; // Raw note out of range
+		// Note-range
+		if (event_num < zmop->note_low || event_num > zmop->note_high)
+			return; // Raw note out of range
 
-			offset = zmop->note_transpose[event_num];
-		}
-		// Note-on
-		else {
-			// Note-range
-			if (event_num < zmop->note_low || event_num > zmop->note_high)
-				return; // Raw note out of range
-
-			// Transpose
+		if (is_on) {
+			// Transpose: the note keeps the zmop's transpose of now until its note-off
 			offset = zmop->transpose_octave * 12 + zmop->transpose_semitone + global_transpose;
 			zmop->note_transpose[event_num] = offset;
+			uint8_t out_chan = translate && (zmop->flags & FLAG_ZMOP_CHAN_TRANSFILTER) ? (zmop->midi_chans[event_chan] & 0x0F)
+																					   : event_chan;
+			zmop_note_add(zmop, id, (uint8_t)event_num, src->izmip, out_chan, offset, src->active_chain);
+		} else {
+			// Note-off, poly pressure => the transpose of its note (by its id; without one the key's oldest note), the
+			// note-off ends it; no sounding note: the key's last note-on's
+			struct zmop_note_st *nt = zmop_note_find(zmop, id, (uint8_t)event_num, src->izmip);
+			if (nt) {
+				offset = nt->transpose;
+				id = nt->id;
+				if (is_off)
+					zmop_note_remove(zmop, nt);
+			} else {
+				offset = zmop->note_transpose[event_num];
+			}
 		}
 		// Transpose note event
 		int note = event_num + offset;
@@ -2155,6 +2319,11 @@ static void zmop_push_event_tr(struct zmop_st * zmop, jack_midi_event_t * ev, in
 		event_chan = zmop->midi_chans[event_chan] & 0x0F;
 		ev->buffer[0] = (ev->buffer[0] & 0xF0) | event_chan;
 	}
+
+	// All notes off: the channel's sounding notes end
+	if ((zmop->flags & FLAG_ZMOP_NOTERANGE) && event_type == CTRL_CHANGE && ev->size >= 2 &&
+		(ev->buffer[1] == 120 || ev->buffer[1] == 123))
+		zmop_notes_clear_chan(zmop, event_chan);
 
 	// Fine-Tuning, using pitch-bending messages ...
 	jack_midi_event_t xev;
@@ -2188,14 +2357,14 @@ static void zmop_push_event_tr(struct zmop_st * zmop, jack_midi_event_t * ev, in
 
 	// Add core event to output
 	if (ring)
-		zmop_ring_push(ring, ev, src, src->id, izmop, src_key, 0);
+		zmop_ring_push(ring, ev, src, id, izmop, src_key, 0);
 	if (jack_out && jack_midi_event_write(zmop->buffer, ev->time, ev->buffer, ev->size))
 		fprintf(stderr, "ZynMidiRouter: Error writing jack midi output event!\n");
 
 	// Add tuning event to output
 	if (xev.size > 0) {
 		if (ring)
-			zmop_ring_push(ring, &xev, src, src->id, izmop, ZYNRING_MIDI_NONE, ZYNRING_MIDI_DERIVED);
+			zmop_ring_push(ring, &xev, src, id, izmop, ZYNRING_MIDI_NONE, ZYNRING_MIDI_DERIVED);
 		if (jack_out && jack_midi_event_write(zmop->buffer, xev.time, xev.buffer, ev->size))
 			fprintf(stderr, "ZynMidiRouter: Error writing jack midi output event!\n");
 	}
@@ -2321,7 +2490,8 @@ int zmip_send_all_notes_off(uint8_t izmip) {
 		buffer[0] = 0x80 + (chan & 0x0F);
 		for (note = 0; note < 128; note++) {
 			buffer[1] = note;
-			if (zmops[izmop].note_state[note] > 0)
+			// (a note-off per sounding note of the key: two inputs may hold it)
+			for (int k = zmops[izmop].note_state[note]; k > 0; --k)
 				if (!write_rb_midi_event(zmips[izmip].rbuffer, buffer, 3))
 					return 0;
 		}
@@ -2349,7 +2519,7 @@ int zmip_send_all_notes_off_chain(uint8_t izmip, uint8_t izmop) {
 	buffer[2] = 0;
 	for (note = 0; note < 128; note++) {
 		buffer[1] = note;
-		if (zmops[izmop].note_state[note] > 0)
+		for (int k = zmops[izmop].note_state[note]; k > 0; --k)
 			if (!write_rb_midi_event(zmips[izmip].rbuffer, buffer, 3))
 				return 0;
 	}
