@@ -357,6 +357,20 @@ void* zmop_get_step_ring();
 // The ring's counters: records pushed and dropped (full). Returns 1 while a reader is attached, else 0
 int zmop_get_step_ring_info(uint32_t* pushed, uint32_t* dropped);
 
+// The output rings: per chain zmop (ZMOP_CH0..ZMOP_MOD), every event the router writes to the zmop's JACK
+// output, as it goes there (after the zmop's filters, channel translation, note range, transpose and tuning),
+// as frame-stamped records (zynring.h, zynring_midi) with the source input (zmip, ZYNRING_MIDI_NO_ZMIP for
+// the zmop's direct sends) and its MPE flags, for zynsmf's recording (an input's recording offset needs the
+// source). Written only while a reader is attached (zynring_attach), then also while the port is
+// unconnected; without a reader nothing changes. SysEx doesn't go there. Static rings that live as long as
+// the library: the address of a ring's header (zynring*), NULL for another zmop or before init_jack_midi.
+#define ZMOP_OUT_RING_SIZE 1024
+#define NUM_ZMOP_OUT_RINGS NUM_ZMOP_CHAINS
+void* zmop_get_out_ring(int iz);
+// A ring's counters: records pushed and dropped (full). Returns 1 while a reader is attached, 0 if not, -1
+// for a zmop without an output ring
+int zmop_get_out_ring_info(int iz, uint32_t* pushed, uint32_t* dropped);
+
 // Flag management
 int zmop_set_flags(int iz, uint32_t flags);
 uint32_t zmop_get_flags(int iz);

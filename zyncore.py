@@ -75,6 +75,10 @@ def lib_zyncore_init():
 	# The step ring's address: a pointer (the default int would cut it on 64-bit)
 	lib_zyncore.zmop_get_step_ring.restype = c_void_p
 	lib_zyncore.zmop_get_step_ring_info.argtypes = [POINTER(c_uint32), POINTER(c_uint32)]
+	# The chain zmops' output rings (zynsmf's recording): pointers as well
+	lib_zyncore.zmop_get_out_ring.restype = c_void_p
+	lib_zyncore.zmop_get_out_ring.argtypes = [c_int]
+	lib_zyncore.zmop_get_out_ring_info.argtypes = [c_int, POINTER(c_uint32), POINTER(c_uint32)]
 
 	#raise Exception("Failed to initialise zyncontrol", 1)
 	#raise Exception("Failed to initialise zynmidirouter", 2)
