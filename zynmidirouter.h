@@ -229,8 +229,10 @@ int zmip_get_flag_system_rt(int iz);
 int zmip_set_flag_sysex(int iz, uint8_t flag);
 int zmip_get_flag_sysex(int iz);
 
-// MPE devices: the member channels of a zone (0..15, 0 = no zone). They only mark the input's
-// events in the step ring (zmop_get_step_ring: ZYNRING_MIDI_MPE, ZYNRING_MIDI_MASTER); the routing is unchanged
+// MPE devices: the member channels of a zone (0..15, 0 = no zone). They mark the input's events in the
+// step ring (zmop_get_step_ring: ZYNRING_MIDI_MPE, ZYNRING_MIDI_MASTER), and zynthian's MIDI master channel
+// (set_midi_master_chan) doesn't apply to the zones' channels: their events are routed as any other's, not
+// dropped nor captured for the UI. The routing is otherwise unchanged
 int zmip_set_mpe_zones(int iz, uint8_t lower_members, uint8_t upper_members);
 int zmip_get_mpe_zones(int iz);	// lower_members | upper_members << 8
 

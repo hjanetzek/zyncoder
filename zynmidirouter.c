@@ -749,6 +749,12 @@ int zmop_get_step_ring_info(uint32_t* pushed, uint32_t* dropped) {
 	return step_ring.hdr.magic == ZYNRING_MAGIC && zynring_has_reader(&step_ring.hdr);
 }
 
+// A channel of an MPE device's zone (its master or a member channel): the lower zone 0..lower_members, the upper
+// zone 15-upper_members..15
+static inline int zmip_mpe_zone_chan(const struct zmip_st *zmip, uint8_t chan) {
+	return (zmip->mpe_lower && chan <= zmip->mpe_lower) || (zmip->mpe_upper && chan >= 15 - zmip->mpe_upper);
+}
+
 // An event to the step ring at its frame. zmip: the source input (ZYNRING_MIDI_NO_ZMIP for none).
 // SysEx doesn't go there (step_out drops it).
 static void step_ring_push(jack_midi_event_t *ev, int izmip) {
@@ -1619,8 +1625,10 @@ int jack_process(jack_nframes_t nframes, void *arg) {
 			}
 		}
 
-		// Just after mapping: Capture for UI or ignore MASTER CHANNEL events
-		if (event_type < SYSTEM_EXCLUSIVE && event_chan == midi_master_chan) {
+		// Just after mapping: Capture for UI or ignore MASTER CHANNEL events. Not from an MPE device's zone:
+		// its channels are its notes' and its zone master's (a member or master channel dropped here would never
+		// reach the chains or the step ring), so zynthian's master channel doesn't apply to them
+		if (event_type < SYSTEM_EXCLUSIVE && event_chan == midi_master_chan && !zmip_mpe_zone_chan(zmip, event_chan)) {
 			if (zmip->flags & FLAG_ZMIP_UI) {
 				write_zynmidi((event_idev << 24) | (ev->buffer[0] << 16) | (ev->buffer[1] << 8) | (ev->buffer[2]));
 			}
