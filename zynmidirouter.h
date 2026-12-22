@@ -322,6 +322,8 @@ struct zmop_st {
 	int midi_chan;							// Single MIDI channel. -1 for using channel translation map only.
 	int midi_chans[16];						// MIDI channel translation map (-1 to disable a MIDI channel)
 	int route_from_zmips[MAX_NUM_ZMIPS];	// Flags indicating which inputs to route to this output
+	uint8_t route_chans_all[MAX_NUM_ZMIPS];	// Per input: 1 = all its channels, untouched (an MPE device's route to an
+											// MPE chain), 0 = the zmop's channel filter / translation (active chain, MULTI)
 	uint8_t cc_route[128];					// CCs routed to output (0 = blocked, 1 = routed)
 	uint32_t flags;							// Bitwise flags influencing output behaviour
 	uint8_t note_low;						// Note range => Low note
@@ -386,6 +388,12 @@ int zmop_get_midi_chan_info(int iz, int *buffer);
 int zmop_reset_routes_from(int izmop);
 int zmop_set_route_from(int izmop, int izmip, int route);
 int zmop_get_route_from(int izmop, int izmip);
+// A route's channel mode (zmop_set_route_from routes, this says how): all = 1, the input's events on every channel
+// pass untouched, without the zmop's channel filter or translation (and the input's active chain mode) - an MPE
+// device's member channels to an MPE chain that is on its own channel for every other input; 0 (default) as any
+// route. Independent of the route itself (kept while unrouted)
+int zmop_set_route_chans_all(int izmop, int izmip, int all);
+int zmop_get_route_chans_all(int izmop, int izmip);
 int zmop_get_routes_info(int izmop, int *buffer);
 int zmop_get_routes_info_all(int *buffer);
 // MIDI Note Range & Transpose

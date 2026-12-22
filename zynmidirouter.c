@@ -53,6 +53,7 @@ uint8_t reassert_pedal = 0;				// 1 to reassert pedal CC when switching active c
 midi_filter_t midi_filter;
 struct zmip_st zmips[MAX_NUM_ZMIPS];
 struct zmop_st zmops[MAX_NUM_ZMOPS];
+static void zmop_push_event_tr(struct zmop_st * zmop, jack_midi_event_t * ev, int translate);
 
 uint8_t event_buffer[JACK_MIDI_BUFFER_SIZE];		// Buffer for processing internal/direct MIDI events
 
@@ -700,6 +701,7 @@ int zmop_init(int iz, char *name, uint32_t flags) {
 
 	// Reset routes
 	for (i = 0; i < MAX_NUM_ZMIPS; i++) {
+		zmops[iz].route_chans_all[i] = 0;
 		zmops[iz].route_from_zmips[i] = 0;
 	}
 
@@ -1100,6 +1102,25 @@ int zmop_set_route_from(int izmop, int izmip, int route) {
 		clear_cc_pedals(izmip);
 	}
 	return 1;
+}
+
+int zmop_set_route_chans_all(int izmop, int izmip, int all) {
+	if (izmop < 0 || izmop >= MAX_NUM_ZMOPS) {
+		fprintf(stderr, "ZynMidiRouter: Bad output port index (%d).\n", izmop);
+		return 0;
+	}
+	if (izmip < 0 || izmip >= MAX_NUM_ZMIPS) {
+		fprintf(stderr, "ZynMidiRouter: Bad input port index (%d).\n", izmip);
+		return 0;
+	}
+	zmops[izmop].route_chans_all[izmip] = all ? 1 : 0;
+	return 1;
+}
+
+int zmop_get_route_chans_all(int izmop, int izmip) {
+	if (izmop < 0 || izmop >= MAX_NUM_ZMOPS || izmip < 0 || izmip >= MAX_NUM_ZMIPS)
+		return -1;
+	return zmops[izmop].route_chans_all[izmip];
 }
 
 int zmop_get_route_from(int izmop, int izmip) {
@@ -1727,6 +1748,7 @@ int jack_process(jack_nframes_t nframes, void *arg) {
 			int tapped = izmop == ZMOP_STEP && step_ring_tap;
 			if ((zmop->n_connections == 0 && !tapped) || !zmop->route_from_zmips[izmip])
 				continue;
+			int chans_all = zmop->route_chans_all[izmip];
 
 			// Channel messages ...
 			uint8_t pedal = 4;
@@ -1738,9 +1760,13 @@ int jack_process(jack_nframes_t nframes, void *arg) {
 							break;
 					}
 				}
+				// A route on all channels (zmop_set_route_chans_all: an MPE device to an MPE chain): every
+				// channel passes untouched, whatever the zmop's channel and the input's mode
+				if (chans_all) {
+				}
 				// If zmop have enabled Channel Translation / Channel Filtering (ACTI/MULTI) and
 				// has a single midi_chan (aka it's not using multi-channel mapping! => ALL CHANS)
-				if (zmop->flags & FLAG_ZMOP_CHAN_TRANSFILTER && zmop->midi_chan >= 0) {
+				else if (zmop->flags & FLAG_ZMOP_CHAN_TRANSFILTER && zmop->midi_chan >= 0) {
 					// ACTI => route events to active chain, translating channel as required  ...
 					if (zmip->flags & FLAG_ZMIP_ACTIVE_CHAIN) {
 						// If (active chain or
@@ -1832,7 +1858,7 @@ int jack_process(jack_nframes_t nframes, void *arg) {
 			if (tapped)
 				step_ring_push(ev, izmip);
 			if (zmop->n_connections > 0)
-				zmop_push_event(zmop, ev);
+				zmop_push_event_tr(zmop, ev, !chans_all);
 
 			// Track zmop MIDI activity
 			zmop_midi_activity |= (1 << izmop);
@@ -1874,6 +1900,11 @@ int jack_process(jack_nframes_t nframes, void *arg) {
 //	zmop: Pointer to the zmop describing the MIDI output
 //	ev: Pointer to a valid jack midi event
 void zmop_push_event(struct zmop_st * zmop, jack_midi_event_t * ev) {
+	zmop_push_event_tr(zmop, ev, 1);
+}
+
+// translate: 0 for a route on all channels (route_chans_all): the event's channel stays
+static void zmop_push_event_tr(struct zmop_st * zmop, jack_midi_event_t * ev, int translate) {
 	if (!zmop)
 		return;
 
@@ -1912,7 +1943,7 @@ void zmop_push_event(struct zmop_st * zmop, jack_midi_event_t * ev) {
 	}
 
 	// Channel translation
-	if ((zmop->flags & FLAG_ZMOP_CHAN_TRANSFILTER) && event_type >= NOTE_OFF && event_type <= PITCH_BEND) {
+	if (translate && (zmop->flags & FLAG_ZMOP_CHAN_TRANSFILTER) && event_type >= NOTE_OFF && event_type <= PITCH_BEND) {
 		event_chan = zmop->midi_chans[event_chan] & 0x0F;
 		ev->buffer[0] = (ev->buffer[0] & 0xF0) | event_chan;
 	}
