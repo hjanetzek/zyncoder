@@ -162,7 +162,6 @@ static inline void zynring_init(zynring* r, uint32_t capacity, uint32_t record_s
     r->record_size = record_size;
     r->capacity = capacity;
     r->stall_cycles = ZYNRING_STALL_CYCLES;
-    __atomic_thread_fence(__ATOMIC_RELEASE);
 }
 
 /* 0 if r is a ring of this version and record size (and a usable capacity), else -1 */
