@@ -79,6 +79,9 @@ def lib_zyncore_init():
 	lib_zyncore.zmop_get_out_ring.restype = c_void_p
 	lib_zyncore.zmop_get_out_ring.argtypes = [c_int]
 	lib_zyncore.zmop_get_out_ring_info.argtypes = [c_int, POINTER(c_uint32), POINTER(c_uint32)]
+	# zynseq's seq ring (ZMIP_STEP's events with their note ids): an address from zynseq getSeqRing()
+	lib_zyncore.zmip_set_step_ring.argtypes = [c_void_p]
+	lib_zyncore.zmip_get_step_ring_info.argtypes = [POINTER(c_uint32), POINTER(c_uint32), POINTER(c_uint32)]
 
 	#raise Exception("Failed to initialise zyncontrol", 1)
 	#raise Exception("Failed to initialise zynmidirouter", 2)

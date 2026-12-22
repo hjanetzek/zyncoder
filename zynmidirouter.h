@@ -205,6 +205,13 @@ struct zmip_st {
 	uint8_t cc_ui_only[16][128];			// CCs (chan x cc) captured for UI but not routed to zmops (0 = routed, 1 = UI only)
 	uint8_t mpe_lower;						// An MPE device: member channels of its lower zone (master channel 1), 0 for none
 	uint8_t mpe_upper;						// An MPE device: member channels of its upper zone (master channel 16), 0 for none
+
+	// The current event's note id and its parent, from a producer's ring (zynseq's seq ring for ZMIP_STEP:
+	// zmip_set_step_ring), 0 none; its bytes are copied to ring_buf (the event map rewrites them in place)
+	uint32_t event_id;
+	uint32_t event_parent;
+	uint8_t ring_event;						// 1: the current event came from the ring
+	uint8_t ring_buf[8];
 };
 
 // MIDI Input port (ZMIPs) management
@@ -247,6 +254,21 @@ int zmip_reset_cc_ui_only(int iz);
 
 // Routing
 int zmip_set_route_chains(int iz, int route);			// Route/un-route a MIDI input port (zmip) to/from *ALL* zmop chains
+
+// zynseq's seq ring (the note-ids design §4.1, zynthian-stuff research/2026-12-22-note-ids-design.md): zynseq
+// writes every event it sends to zynseq:output into a zynring (zynring.h v2, zynring_midi: its frame and note
+// id), and the router takes ZMIP_STEP's events from that ring, not from step_in's buffer: the ids come with the
+// events, no pairing by frame or bytes. The JACK edge zynseq:output -> step_in stays: it orders zynseq before
+// the router, so a cycle's records are read in that cycle (frame - the cycle's first frame in [0, nframes);
+// a record of an earlier cycle is applied at frame 0 and counted stale, one of a later cycle waits). Without
+// a ring, step_in's buffer is read as any input's. ring: the ring's header (zynseq getSeqRing()), NULL
+// detaches; the process callback claims its cursor (any thread may call this). Returns 0, or -1 if it isn't
+// a zynring v2 of zynring_midi records
+int zmip_set_step_ring(void* ring);
+// Its counters since init: records read and the stale ones among them, cursors the producer's watchdog
+// evicted (the router resumed). Returns 1 while the router reads a ring, else 0
+int zmip_get_step_ring_info(uint32_t* read, uint32_t* stale, uint32_t* resumed);
+
 
 //-----------------------------------------------------------------------------
 // MIDI Output Ports (ZMOPs)
@@ -364,7 +386,8 @@ int zmop_get_step_ring_info(uint32_t* pushed, uint32_t* dropped);
 // as frame-stamped records (zynring.h, zynring_midi) with the source input (zmip, ZYNRING_MIDI_NO_ZMIP for
 // the zmop's direct sends) and its MPE flags, for zynsmf's recording (an input's recording offset needs the
 // source), the zmop, the channel and key before channel translation and transposition (src_chan, src_key)
-// and ids 0 for now (the tuning bend: ZYNRING_MIDI_DERIVED). Written only while a reader's cursor is live
+// and the note's id (zynseq's from its seq ring; the tuning bend: ZYNRING_MIDI_DERIVED with its note's id).
+// Written only while a reader's cursor is live
 // (zynring_claim; up to ZYNRING_READERS readers per ring), then also while the port is unconnected; without a
 // reader nothing changes. The watchdog as for the step ring. SysEx doesn't go there. Static rings that live
 // as long as the library: the address of a ring's header (zynring*), NULL for another zmop or before
