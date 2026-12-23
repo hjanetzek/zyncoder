@@ -216,6 +216,7 @@ struct zmip_st {
 	uint8_t cc_ui_only[16][128];			// CCs (chan x cc) captured for UI but not routed to zmops (0 = routed, 1 = UI only)
 	uint8_t mpe_lower;						// An MPE device: member channels of its lower zone (master channel 1), 0 for none
 	uint8_t mpe_upper;						// An MPE device: member channels of its upper zone (master channel 16), 0 for none
+	uint8_t mpe_auto;						// 1: its zones follow the device's MPE configuration messages (zmip_set_mpe_auto)
 
 	// The current event's note id and its parent, from a producer's ring (zynseq's seq ring for ZMIP_STEP:
 	// zmip_set_step_ring), 0 none; its bytes are copied to ring_buf (the event map rewrites them in place)
@@ -264,6 +265,11 @@ int zmip_get_flag_sysex(int iz);
 // dropped nor captured for the UI. The routing is otherwise unchanged
 int zmip_set_mpe_zones(int iz, uint8_t lower_members, uint8_t upper_members);
 int zmip_get_mpe_zones(int iz);	// lower_members | upper_members << 8
+// An MPE device's zones learned from its own MPE configuration messages (MCM: RPN 6 on channel 1 sets the lower
+// zone's member channels, on channel 16 the upper's; 0 ends the zone; a zone that overlaps the other shrinks it, as
+// the MPE spec says). on: 1 learn (the zones set until then stay until an MCM comes), 0 the zones as set
+int zmip_set_mpe_auto(int iz, int on);
+int zmip_get_mpe_auto(int iz);
 
 // MIDI chans reserved for UI
 int zmip_set_ui_midi_chans(int iz, uint16_t ui_midi_chans);

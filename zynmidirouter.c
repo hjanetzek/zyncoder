@@ -471,6 +471,7 @@ int zmip_init(int iz, char *name, uint32_t flags) {
 	zmips[iz].ui_midi_chans = 0;
 	zmips[iz].mpe_lower = 0;
 	zmips[iz].mpe_upper = 0;
+	zmips[iz].mpe_auto = 0;
 	memset(zmips[iz].last_ctrl_val, 0, 16 * 128);
 	memset(zmips[iz].cc_ui_only, 0, 16 * 128);
 	memset(zmips[iz].n_notes, 0, sizeof(zmips[iz].n_notes));
@@ -655,6 +656,36 @@ int zmip_set_mpe_zones(int iz, uint8_t lower_members, uint8_t upper_members) {
 	zmips[iz].mpe_lower = lower_members;
 	zmips[iz].mpe_upper = upper_members;
 	return 1;
+}
+
+int zmip_set_mpe_auto(int iz, int on) {
+	if (iz < 0 || iz >= MAX_NUM_ZMIPS) {
+		fprintf(stderr, "ZynMidiRouter: Bad input port index (%d).\n", iz);
+		return 0;
+	}
+	zmips[iz].mpe_auto = on ? 1 : 0;
+	return 1;
+}
+
+int zmip_get_mpe_auto(int iz) {
+	if (iz < 0 || iz >= MAX_NUM_ZMIPS)
+		return 0;
+	return zmips[iz].mpe_auto;
+}
+
+// An MCM from an input learning its zones (zmip_set_mpe_auto): RPN 6's value on channel 1 (lower) or 16 (upper)
+static void zmip_mpe_mcm(struct zmip_st * zmip, uint8_t chan, uint8_t members) {
+	if (members > 15)
+		members = 15;
+	if (chan == 0) {
+		zmip->mpe_lower = members;
+		if (zmip->mpe_upper && members + zmip->mpe_upper > 14)
+			zmip->mpe_upper = members >= 14 ? 0 : 14 - members;
+	} else {
+		zmip->mpe_upper = members;
+		if (zmip->mpe_lower && members + zmip->mpe_lower > 14)
+			zmip->mpe_lower = members >= 14 ? 0 : 14 - members;
+	}
 }
 
 int zmip_get_mpe_zones(int iz) {
@@ -2032,6 +2063,15 @@ int jack_process(jack_nframes_t nframes, void *arg) {
 				ev->buffer[0] = (event_type << 4) | event_chan;
 				//fprintf(stderr, "MIDI EVENT: "); for(int x = 0; x < ev->size; ++x) fprintf(stderr, "%x ", ev->buffer[x]); fprintf(stderr, "\n");
 			}
+		}
+
+		// An MPE device learning its zones: its MCM (RPN 0/6 on channel 1 or 16, then the data entry), before the master
+		// channel takes channel 1 or 16 (the RPN's CCs are kept here for that)
+		if (zmip->mpe_auto && event_type == CTRL_CHANGE && (event_chan == 0 || event_chan == 15)) {
+			if (event_num == 101 || event_num == 100)
+				zmip->last_ctrl_val[event_chan][event_num] = event_val;
+			else if (event_num == 6 && zmip->last_ctrl_val[event_chan][101] == 0 && zmip->last_ctrl_val[event_chan][100] == 6)
+				zmip_mpe_mcm(zmip, event_chan, event_val);
 		}
 
 		// Just after mapping: Capture for UI or ignore MASTER CHANNEL events. Not from an MPE device's zone:
