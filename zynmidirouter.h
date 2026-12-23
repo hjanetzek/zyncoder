@@ -170,7 +170,10 @@ void reset_midi_filter_cc_map();
 #define ZMIP_FAKE_INT 26		// BUFFER: Internal MIDI (to ALL zmops => MUST BE CHANGED!!) => Used by zyncoder, zynaptik (CV/Gate), zyntof, etc.
 #define ZMIP_CTRL 27			// Engine's controller feedback (setBfree, others?) => It's hardcoded in chain_manager. Update if this number changes!!
 #define ZMIP_FAKE_UI 28			// BUFFER: MIDI from UI (to Chain zmops)
-#define MAX_NUM_ZMIPS 29
+#define ZMIP_CHAIN0 29			// Chain returns: MIDI from chain zmop N's chain (its last MIDI tool), ZMIP_CHAIN0 + N
+#define NUM_ZMIP_CHAINS 17		// one per chain zmop (NUM_ZMOP_CHAINS)
+#define NUM_ROUTER_ZMIPS 29		// the inputs the router's own process callback reads (the chain returns: the return stages)
+#define MAX_NUM_ZMIPS 46
 #define NUM_ZMIP_DEVS 24
 
 #define FLAG_ZMIP_UI 1
@@ -240,6 +243,7 @@ int zmip_get_seq_index();
 int zmip_get_step_index();
 int zmip_get_int_index();
 int zmip_get_ctrl_index();
+int zmip_get_chain_index(int izmop);	// a chain zmop's chain return input: ZMIP_CHAIN0 + izmop, -1 for another zmop
 
 // Flag management
 int zmip_set_flags(int iz, uint32_t flags);
@@ -286,6 +290,45 @@ int zmip_set_step_ring(void* ring);
 // Its counters since init: records read and the stale ones among them, cursors the producer's watchdog
 // evicted (the router resumed). Returns 1 while the router reads a ring, else 0
 int zmip_get_step_ring_info(uint32_t* read, uint32_t* stale, uint32_t* resumed);
+
+// Chain-to-chain MIDI through the router (the note-ids design Q8, zynthian-stuff research/2026-12-22-note-ids-design.md
+// "Phase 3"): a chain's MIDI output that feeds other chains comes back into the router as the chain return input
+// ZMIP_CHAIN0 + its zmop, so the destination chain's zmop settings apply to it (channel, note range, transpose,
+// tuning, the note and system filters; CC and program change pass as from the UI input) and its notes have ids in
+// the destination's output ring (for the MPE expander's ring-input mode and zynsmf).
+//
+// Without a JACK loop: a destination zmop is assigned a return stage (zmop_set_return_stage, 1..ZMR_MAX_STAGES),
+// a JACK client of its own ("ZynMidiReturn<stage>", in this process) with an input port per source chain
+// (ch<N>_in: the source chain's last MIDI tool, or its zmop's port for an empty chain) and an output port per
+// destination (ch<N>_out: the destination chain's first processor connects there instead of ZynMidiRouter:ch<N>_out).
+// The graph is ZynMidiRouter -> source chains -> ZynMidiReturn1 -> their destinations -> ZynMidiReturn2 ...: a
+// destination's stage is one more than the highest stage of its sources (a chain fed by a destination of stage 1
+// is at stage 2). Each stage's sync_in is connected from the stage before (ZynMidiRouter:sync_out for stage 1), so
+// a stage always runs after the router in the cycle, also without a chain connection. The router hands a staged
+// zmop's events of the cycle (its inputs' as routed, its direct sends) to the stage, which merges them by frame
+// with its chain returns and does the zmop's output (filters, note range, transpose, its output ring, the JACK
+// output): no added latency, a note keeps its frame.
+//
+// Ids: a source chain's output notes take the ids of the notes its zmop sent this cycle or the two before (the same
+// channel and key at the same frame: a pass-through tool or an empty chain; else the oldest such within two
+// periods: a tool that delays). Notes the chain made (an LV2 MIDI tool's, e.g. an arpeggiator) get a new router id
+// (origin ZYNRING_ID_ROUTER) without a parent, flagged ZYNRING_MIDI_STANDIN. A note-off ends the oldest sounding
+// note of its channel and key. A producer that knows its notes' ids and parents (zynmod's ZM Arp) gives the
+// source chain's events by a ring (zmip_set_chain_ring): those are taken as they are.
+// The route: zmop_set_route_from(destination, zmip_get_chain_index(source), 1).
+#define ZMR_MAX_STAGES 4
+// A zmop's return stage: 0 the router (the default), 1..ZMR_MAX_STAGES (the stage's client is created then, and the
+// ones before it). Returns 1, 0 on error (not a chain zmop, a bad stage, the client can't be created)
+int zmop_set_return_stage(int izmop, int stage);
+int zmop_get_return_stage(int izmop);
+// A source chain's events by a ring (zynring v2 of zynring_midi records, written by a JACK client that runs before
+// the return stages in the cycle, e.g. zynmod's ZM Arp): the chain return reads it instead of its JACK input (the
+// JACK edge stays: it orders the producer before the stages). NULL detaches. Returns 0, -1 if it isn't such a ring
+int zmip_set_chain_ring(int izmop, void* ring);
+// A stage's counters since init: events handed to it by the router (and the ones dropped, its queue full), chain
+// return events read, notes paired to their source's ids, new ids given. Returns 1 while the stage's client runs
+int zmr_get_stage_info(int stage, uint32_t* deferred, uint32_t* dropped, uint32_t* returned, uint32_t* paired,
+					   uint32_t* new_ids);
 
 // Live input's note ids (origin ZYNRING_ID_ROUTER, zmip_st.notes): the last id given, and the notes forgotten
 // because an input channel's or a zmop's table was full
@@ -402,6 +445,7 @@ struct zmop_st {
 	uint16_t last_pb_val[16];				// Last pitch-bending value. Do we need multi-channel tracking for MPE?
 
 	int n_connections;						// Quantity of jack connections (used for optimisation)
+	uint8_t stage;							// its return stage (zmop_set_return_stage): 0 the router
 };
 
 // MIDI output port (ZMOPs) management

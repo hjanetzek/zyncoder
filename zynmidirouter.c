@@ -61,8 +61,12 @@ typedef struct {
 	uint32_t id;
 	uint32_t parent;
 	int8_t active_chain;	// the active chain the event goes by (a note-off: its note-on's)
+	uint8_t flags;			// ZYNRING_MIDI_* the rings' records get (ZYNRING_MIDI_STANDIN: an id a chain return gave)
 } ev_src_t;
-static void zmop_push_event_tr(struct zmop_st * zmop, jack_midi_event_t * ev, int translate, zynring * ring, const ev_src_t * src, int izmop, int jack_out);
+static void zmop_push_event_tr(struct zmop_st * zmop, jack_midi_event_t * ev, int translate, zynring * ring, const ev_src_t * src, int izmop, void * jbuf);
+static void zmr_defer(int izmop, jack_midi_event_t * ev, const ev_src_t * src, int translate);
+static void zmr_hist_add(int izmop, const jack_midi_event_t * ev, uint32_t id, uint32_t parent);
+static void zmr_stages_close();
 
 uint8_t event_buffer[JACK_MIDI_BUFFER_SIZE];		// Buffer for processing internal/direct MIDI events
 
@@ -91,6 +95,37 @@ static int step_ring_tap;				// the step ring has a reader in the current cycle
 static uint32_t out_ring_tap;			// bit izmop: the zmop's output ring has a reader in the current cycle
 static jack_nframes_t ring_stall_nframes;	// the period the rings' watchdog limit was set for
 static jack_nframes_t cycle_nframes;	// the current cycle's period
+
+// Chain returns (zmop_set_return_stage, the note-ids design Q8). A staged zmop's events of the cycle, as the router
+// routed them (its inputs' and direct sends'), for its stage: the event bytes in a pool. Written by the router's
+// callback, read by the stage's later in the cycle (JACK orders them: ZynMidiRouter:sync_out -> the stages)
+#define ZMR_QUEUE_EVENTS 256
+#define ZMR_QUEUE_BYTES 4096
+typedef struct {
+	jack_nframes_t time;
+	uint16_t off, size;
+	ev_src_t src;
+	uint8_t translate;
+} zmr_qev;
+static struct {
+	zmr_qev ev[ZMR_QUEUE_EVENTS];
+	uint8_t data[ZMR_QUEUE_BYTES];
+	uint32_t n, bytes;
+	uint8_t stage;			// the stage the router queued them for
+} zmr_queue[NUM_ZMOP_CHAINS];
+static jack_port_t * sync_port;			// ZynMidiRouter:sync_out (-> ZynMidiReturn1:sync_in)
+// A chain zmop's note-ons of the last cycles as they went out (channel, key after its translation and transpose):
+// its chain's output notes take their ids (a chain return's pairing). used: a bit per stage that paired it
+#define ZMR_HIST 64
+struct zmr_hist_st {
+	uint32_t frame;
+	uint32_t id, parent;
+	uint8_t chan, key, used;
+};
+static struct {
+	struct zmr_hist_st h[ZMR_HIST];
+	uint32_t n;
+} zmr_hist[NUM_ZMOP_CHAINS];
 
 // zynseq's seq ring (zmip_set_step_ring): ZMIP_STEP's events. The request (any thread), then the process callback's
 // own state: the ring it reads, its cursor, this cycle's range [seq_idx, seq_end)
@@ -486,6 +521,10 @@ int zmip_get_step_index() {
 
 int zmip_get_int_index() {
 	return ZMIP_FAKE_INT;
+}
+
+int zmip_get_chain_index(int izmop) {
+	return izmop >= 0 && izmop < NUM_ZMIP_CHAINS ? ZMIP_CHAIN0 + izmop : -1;
 }
 
 int zmip_get_ctrl_index() {
@@ -991,6 +1030,7 @@ static void zmop_ring_push(zynring *ring, jack_midi_event_t *ev, const ev_src_t 
 						   uint8_t src_key, uint8_t flags) {
 	if (ev->size < 1 || ev->buffer[0] == SYSTEM_EXCLUSIVE)
 		return;
+	flags |= src->flags;
 	int izmip = src->izmip;
 	if (izmip >= 0 && izmip < MAX_NUM_ZMIPS) {
 		struct zmip_st *zmip = zmips + izmip;
@@ -1614,6 +1654,11 @@ int init_jack_midi(char *name) {
 	if (!zmip_init(ZMIP_CTRL, "ctrl_in", ZMIP_CTRL_FLAGS)) return 0;
 	if (!zmip_init(ZMIP_FAKE_INT, NULL, ZMIP_INT_FLAGS)) return 0;
 	if (!zmip_init(ZMIP_FAKE_UI, NULL, ZMIP_UI_FLAGS)) return 0;
+	// The chain returns (no port here: the return stages' clients have them)
+	for (i = 0; i < NUM_ZMIP_CHAINS; i++)
+		if (!zmip_init(ZMIP_CHAIN0 + i, NULL, 0)) return 0;
+	// The return stages run after the router (zmop_set_return_stage)
+	sync_port = jack_port_register(jack_client, "sync_out", JACK_DEFAULT_MIDI_TYPE, JackPortIsOutput, 0);
 
 	// Init MIDI Output Ports (ZMOPs)
 	for (i = ZMOP_CH0; i <= ZMOP_CH15; i++) {
@@ -1676,6 +1721,7 @@ int init_jack_midi(char *name) {
 }
 
 int end_jack_midi() {
+	zmr_stages_close();
 	if (jack_deactivate(jack_client)) {
 		fprintf(stderr, "ZynMidiRouter: Error deactivating jack client.\n");
 	}
@@ -1841,12 +1887,21 @@ int jack_process(jack_nframes_t nframes, void *arg) {
 	}
 	out_ring_tap = 0;
 	for (int i = 0; i < NUM_ZMOP_OUT_RINGS; ++i) {
+		// (a staged zmop's ring: its return stage writes it and runs its watchdog)
+		if (i < NUM_ZMOP_CHAINS && zmops[i].stage)
+			continue;
 		if (zynring_has_reader(&out_rings[i].hdr)) {
 			zynring_watchdog(&out_rings[i].hdr);
 			if (zynring_has_reader(&out_rings[i].hdr))
 				out_ring_tap |= 1u << i;
 		}
 	}
+
+	// The return stages' sync edge (no events), the staged zmops' queues of this cycle
+	if (sync_port)
+		jack_midi_clear_buffer(jack_port_get_buffer(sync_port, nframes));
+	for (int i = 0; i < NUM_ZMOP_CHAINS; ++i)
+		zmr_queue[i].n = zmr_queue[i].bytes = 0;
 
 	// Initialise zmops (MIDI output structures)
 	struct zmop_st * zmop;
@@ -1856,9 +1911,9 @@ int jack_process(jack_nframes_t nframes, void *arg) {
 			jack_midi_clear_buffer(zmops[i].buffer);
 	}
 
-	// Initialise input structure for each MIDI input
+	// Initialise input structure for each MIDI input (the router's own: the chain returns are the stages')
 	struct zmip_st * zmip;
-	for (int i = 0; i < MAX_NUM_ZMIPS; ++i) {
+	for (int i = 0; i < NUM_ROUTER_ZMIPS; ++i) {
 		zmip = zmips + i;
 		if (midi_learning_mode && i == ZMIP_CTRL)
 			continue; // Don't feedback controls when learning
@@ -1882,7 +1937,7 @@ int jack_process(jack_nframes_t nframes, void *arg) {
 		// Find the earliest unprocessed event from all input buffers
 		jack_nframes_t 	event_time = 0xFFFFFFFE; // Time of earliest unprocessed event (processed events have time set to 0xFFFFFFFF)
 		int izmip = -1;
-		for (int i = 0; i < MAX_NUM_ZMIPS; ++i) {
+		for (int i = 0; i < NUM_ROUTER_ZMIPS; ++i) {
 			zmip = zmips + i;
 			if (zmip->event.time < event_time) {
 				event_time = zmip->event.time;
@@ -2207,8 +2262,10 @@ int jack_process(jack_nframes_t nframes, void *arg) {
 			// (the source channel: before the active chain's translation above, event_b0)
 			if (tapped)
 				zmop_ring_push(&step_ring.hdr, ev, &src, src.id, izmop, ev_src_key(ev), 0);
-			if (zmop->n_connections > 0 || out_ring || izmop < NUM_ZMOP_CHAINS)
-				zmop_push_event_tr(zmop, ev, !chans_all, out_ring, &src, izmop, zmop->n_connections > 0);
+			if (izmop < NUM_ZMOP_CHAINS && zmop->stage)
+				zmr_defer(izmop, ev, &src, !chans_all);
+			else if (zmop->n_connections > 0 || out_ring || izmop < NUM_ZMOP_CHAINS)
+				zmop_push_event_tr(zmop, ev, !chans_all, out_ring, &src, izmop, zmop->n_connections > 0 ? zmop->buffer : NULL);
 
 			// Track zmop MIDI activity
 			zmop_midi_activity |= (1 << izmop);
@@ -2238,6 +2295,11 @@ int jack_process(jack_nframes_t nframes, void *arg) {
 				if (ev.time==0xFFFFFFFF) break;
 				// zynstep_send_* events to the step ring too, a chain zmop's direct events to its output ring
 				ev_src_t dsrc = {-1, ev_src_chan(&ev), 0, 0, (int8_t)active_chain};
+				if (izmop < NUM_ZMOP_CHAINS && zmop->stage) {
+					// (a staged zmop's: its stage writes them)
+					zmr_defer(izmop, &ev, &dsrc, 0);
+					continue;
+				}
 				if (izmop == ZMOP_STEP && step_ring_tap)
 					zmop_ring_push(&step_ring.hdr, &ev, &dsrc, 0, izmop, ev_src_key(&ev), 0);
 				if (izmop < NUM_ZMOP_OUT_RINGS && (out_ring_tap & (1u << izmop)))
@@ -2258,15 +2320,16 @@ int jack_process(jack_nframes_t nframes, void *arg) {
 //	ev: Pointer to a valid jack midi event
 void zmop_push_event(struct zmop_st * zmop, jack_midi_event_t * ev) {
 	ev_src_t src = {-1, ev_src_chan(ev), 0, 0, (int8_t)active_chain};
-	zmop_push_event_tr(zmop, ev, 1, NULL, &src, -1, 1);
+	zmop_push_event_tr(zmop, ev, 1, NULL, &src, -1, zmop->buffer);
 }
 
 // translate: 0 for a route on all channels (route_chans_all): the event's channel stays. ring: the zmop's
 // output ring while it has a reader (else NULL): it gets what goes to the JACK output, from src (the input, the
 // channel there before any translation, the note's id) to izmop, with the key before transposition. jack_out:
-// write the JACK output (0 while the port has no connections: the zmop's tracking still runs)
+// jbuf: the JACK output buffer to write (NULL while the port has no connections: the zmop's tracking still runs;
+// a staged zmop's: its return stage's port)
 static void zmop_push_event_tr(struct zmop_st * zmop, jack_midi_event_t * ev, int translate, zynring * ring, const ev_src_t * src,
-							   int izmop, int jack_out) {
+							   int izmop, void * jbuf) {
 	if (!zmop)
 		return;
 
@@ -2358,14 +2421,17 @@ static void zmop_push_event_tr(struct zmop_st * zmop, jack_midi_event_t * ev, in
 	// Add core event to output
 	if (ring)
 		zmop_ring_push(ring, ev, src, id, izmop, src_key, 0);
-	if (jack_out && jack_midi_event_write(zmop->buffer, ev->time, ev->buffer, ev->size))
+	// A chain zmop's note-on (as it goes out): the chain's own notes, for its chain return's ids
+	if (is_on && izmop >= 0 && izmop < NUM_ZMOP_CHAINS)
+		zmr_hist_add(izmop, ev, id, src->parent);
+	if (jbuf && jack_midi_event_write(jbuf, ev->time, ev->buffer, ev->size))
 		fprintf(stderr, "ZynMidiRouter: Error writing jack midi output event!\n");
 
 	// Add tuning event to output
 	if (xev.size > 0) {
 		if (ring)
 			zmop_ring_push(ring, &xev, src, id, izmop, ZYNRING_MIDI_NONE, ZYNRING_MIDI_DERIVED);
-		if (jack_out && jack_midi_event_write(zmop->buffer, xev.time, xev.buffer, ev->size))
+		if (jbuf && jack_midi_event_write(jbuf, xev.time, xev.buffer, ev->size))
 			fprintf(stderr, "ZynMidiRouter: Error writing jack midi output event!\n");
 	}
 
@@ -2374,6 +2440,447 @@ static void zmop_push_event_tr(struct zmop_st * zmop, jack_midi_event_t * ev, in
 		ev->buffer[1] = (uint8_t)(event_num & 0x7F);
 }
 
+
+//-----------------------------------------------------------------------------
+// Chain returns: the return stages (zmop_set_return_stage, zynmidirouter.h)
+//-----------------------------------------------------------------------------
+
+// A chain return's sounding notes as its chain sent them (channel, key): their ids, for the note-offs
+#define ZMR_SOUNDING 64
+struct zmr_note_st {
+	uint32_t id;
+	uint8_t chan, key;
+};
+// A stage's chain return input: its port, its ring (zmip_set_chain_ring), its sounding notes, the cycle's events
+#define ZMR_CYCLE_EVENTS 256
+typedef struct {
+	jack_midi_event_t ev;		// (buffer: into the port's buffer or ring_data)
+	uint32_t id, parent;
+	uint8_t flags;
+	uint8_t ring_data[8];
+} zmr_rev;
+struct zmr_return_st {
+	jack_port_t * jport;
+	zynring * ring;				// the ring the stage reads (its own cursor), NULL: the port
+	int cursor;
+	struct zmr_note_st notes[ZMR_SOUNDING];
+	int n_notes;
+	zmr_rev ev[ZMR_CYCLE_EVENTS];
+	int n_ev, pos;
+};
+struct zmr_stage_st {
+	jack_client_t * client;
+	jack_port_t * sync_in, * sync_out;
+	jack_port_t * out[NUM_ZMOP_CHAINS];
+	struct zmr_return_st ret[NUM_ZMIP_CHAINS];
+	uint32_t deferred, dropped, returned, paired, new_ids;
+};
+static struct zmr_stage_st zmr_stages[ZMR_MAX_STAGES];
+// The chain rings asked for (zmip_set_chain_ring: any thread); each stage claims its own cursor
+static zynring * zmr_ring_req[NUM_ZMIP_CHAINS];
+
+static void zmr_defer(int izmop, jack_midi_event_t * ev, const ev_src_t * src, int translate) {
+	uint8_t stage = zmops[izmop].stage;
+	if (zmr_queue[izmop].stage != stage) {
+		// (the zmop got another stage meanwhile: this cycle's events go to the new one)
+		zmr_queue[izmop].stage = stage;
+	}
+	struct zmr_stage_st * st = stage && stage <= ZMR_MAX_STAGES ? zmr_stages + stage - 1 : NULL;
+	uint32_t n = zmr_queue[izmop].n, bytes = zmr_queue[izmop].bytes;
+	if (n >= ZMR_QUEUE_EVENTS || bytes + ev->size > ZMR_QUEUE_BYTES || ev->size > 0xFFFF) {
+		if (st)
+			__atomic_store_n(&st->dropped, st->dropped + 1, __ATOMIC_RELAXED);
+		return;
+	}
+	zmr_qev * q = zmr_queue[izmop].ev + n;
+	q->time = ev->time;
+	q->off = (uint16_t)bytes;
+	q->size = (uint16_t)ev->size;
+	q->src = *src;
+	q->translate = (uint8_t)translate;
+	memcpy(zmr_queue[izmop].data + bytes, ev->buffer, ev->size);
+	zmr_queue[izmop].n = n + 1;
+	zmr_queue[izmop].bytes = bytes + (uint32_t)ev->size;
+	if (st)
+		__atomic_store_n(&st->deferred, st->deferred + 1, __ATOMIC_RELAXED);
+}
+
+static void zmr_hist_add(int izmop, const jack_midi_event_t * ev, uint32_t id, uint32_t parent) {
+	if (!id || ev->size < 3)
+		return;
+	uint32_t n = zmr_hist[izmop].n;
+	struct zmr_hist_st * h = zmr_hist[izmop].h + (n % ZMR_HIST);
+	h->frame = cycle_frame0 + ev->time;
+	h->id = id;
+	h->parent = parent;
+	h->chan = ev->buffer[0] & 0x0F;
+	h->key = ev->buffer[1] & 0x7F;
+	h->used = 0;
+	zmr_hist[izmop].n = n + 1;
+}
+
+// A chain return's note-on (its chain's output) at frame F: the id of the note its zmop sent at that frame with that
+// channel and key (exact), else the oldest such within two periods (a tool that delays); 0 none. Taken by this stage
+static struct zmr_hist_st * zmr_pair(int isrc, int stage, uint32_t F, uint8_t chan, uint8_t key, jack_nframes_t nframes) {
+	struct zmr_hist_st * best = NULL;
+	uint32_t n = zmr_hist[isrc].n;
+	uint32_t first = n > ZMR_HIST ? n - ZMR_HIST : 0;
+	uint8_t bit = (uint8_t)(1u << stage);
+	for (uint32_t i = first; i < n; ++i) {
+		struct zmr_hist_st * h = zmr_hist[isrc].h + (i % ZMR_HIST);
+		if ((h->used & bit) || h->chan != chan || h->key != key)
+			continue;
+		int32_t age = zynring_frame_offset(F, h->frame);
+		if (age < 0 || age > 2 * (int32_t)nframes)
+			continue;
+		if (age == 0)
+			return h;
+		if (!best)
+			best = h;
+	}
+	return best;
+}
+
+static void zmr_note_add(struct zmr_return_st * r, uint32_t id, uint8_t chan, uint8_t key) {
+	if (r->n_notes >= ZMR_SOUNDING) {
+		memmove(r->notes, r->notes + 1, (ZMR_SOUNDING - 1) * sizeof(r->notes[0]));
+		--r->n_notes;
+	}
+	r->notes[r->n_notes].id = id;
+	r->notes[r->n_notes].chan = chan;
+	r->notes[r->n_notes].key = key;
+	++r->n_notes;
+}
+
+// The id of a chain return's event: note-on paired or new, note-off the oldest sounding of its key (ended), poly
+// pressure the newest; all notes off forgets the channel's
+static void zmr_event_id(struct zmr_stage_st * st, int stage, int isrc, struct zmr_return_st * r, zmr_rev * e,
+						 jack_nframes_t frame0, jack_nframes_t nframes) {
+	const uint8_t * d = e->ev.buffer;
+	if (e->ev.size < 2 || d[0] >= SYSTEM_EXCLUSIVE)
+		return;
+	uint8_t type = d[0] >> 4, chan = d[0] & 0x0F, key = d[1] & 0x7F;
+	int on = type == NOTE_ON && e->ev.size >= 3 && d[2];
+	if (on) {
+		if (!e->id) {
+			struct zmr_hist_st * h = zmr_pair(isrc, stage, frame0 + e->ev.time, chan, key, nframes);
+			if (h) {
+				h->used |= (uint8_t)(1u << stage);
+				e->id = h->id;
+				e->parent = h->parent;
+				__atomic_store_n(&st->paired, st->paired + 1, __ATOMIC_RELAXED);
+			} else {
+				// a note the chain made (an LV2 MIDI tool's): a new id, no parent
+				uint32_t id = zynring_id_next(ZYNRING_ID_ROUTER, router_note_id);
+				__atomic_store_n(&router_note_id, id, __ATOMIC_RELAXED);
+				e->id = id;
+				e->flags |= ZYNRING_MIDI_STANDIN;
+				__atomic_store_n(&st->new_ids, st->new_ids + 1, __ATOMIC_RELAXED);
+			}
+		}
+		zmr_note_add(r, e->id, chan, key);
+	} else if (type == NOTE_OFF || type == NOTE_ON) {
+		for (int i = 0; i < r->n_notes; ++i) {
+			struct zmr_note_st * nt = r->notes + i;
+			if (e->id ? nt->id != e->id : (nt->chan != chan || nt->key != key))
+				continue;
+			if (!e->id)
+				e->id = nt->id;
+			memmove(nt, nt + 1, (size_t)(r->n_notes - i - 1) * sizeof(*nt));
+			--r->n_notes;
+			break;
+		}
+	} else if (type == KEY_PRESS && !e->id) {
+		for (int i = r->n_notes - 1; i >= 0; --i)
+			if (r->notes[i].chan == chan && r->notes[i].key == key) {
+				e->id = r->notes[i].id;
+				break;
+			}
+	} else if (type == CTRL_CHANGE && (key == 120 || key == 123)) {
+		int j = 0;
+		for (int i = 0; i < r->n_notes; ++i)
+			if (r->notes[i].chan != chan)
+				r->notes[j++] = r->notes[i];
+		r->n_notes = j;
+	}
+}
+
+// A chain return's cycle: its events from its ring or its port, with their ids
+static void zmr_read_return(struct zmr_stage_st * st, int stage, int isrc, jack_nframes_t frame0, jack_nframes_t nframes) {
+	struct zmr_return_st * r = st->ret + isrc;
+	r->n_ev = r->pos = 0;
+	zynring * req = __atomic_load_n(&zmr_ring_req[isrc], __ATOMIC_ACQUIRE);
+	if (req != r->ring) {
+		if (r->ring)
+			zynring_unclaim(r->ring, r->cursor);
+		r->cursor = req ? zynring_claim(req) : -1;
+		r->ring = r->cursor >= 0 ? req : NULL;
+	} else if (r->ring) {
+		zynring_resume(r->ring, r->cursor);
+	}
+	if (r->ring) {
+		uint32_t i = zynring_read_index(r->ring, r->cursor), end = zynring_written(r->ring);
+		for (; i != end && r->n_ev < ZMR_CYCLE_EVENTS; ++i) {
+			const zynring_midi * m = (const zynring_midi *)zynring_at(r->ring, i);
+			int32_t offset = zynring_frame_offset(m->frame, frame0);
+			if (offset >= (int32_t)nframes)
+				break;
+			if (m->size == 0 || m->size > sizeof(r->ev[0].ring_data) || m->data[0] == SYSTEM_EXCLUSIVE)
+				continue;
+			zmr_rev * e = r->ev + r->n_ev++;
+			memcpy(e->ring_data, m->data, sizeof(e->ring_data));
+			e->ev.buffer = e->ring_data;
+			e->ev.size = m->size;
+			e->ev.time = offset < 0 ? 0 : (jack_nframes_t)offset;
+			e->id = m->id;
+			e->parent = m->parent;
+			e->flags = m->flags & ZYNRING_MIDI_STANDIN;
+			zmr_event_id(st, stage, isrc, r, e, frame0, nframes);
+		}
+		zynring_release(r->ring, r->cursor, i);
+	} else if (r->jport) {
+		void * buf = jack_port_get_buffer(r->jport, nframes);
+		uint32_t count = jack_midi_get_event_count(buf);
+		for (uint32_t j = 0; j < count && r->n_ev < ZMR_CYCLE_EVENTS; ++j) {
+			zmr_rev * e = r->ev + r->n_ev;
+			if (jack_midi_event_get(&e->ev, buf, j) || !e->ev.size)
+				continue;
+			e->id = e->parent = 0;
+			e->flags = 0;
+			++r->n_ev;
+			zmr_event_id(st, stage, isrc, r, e, frame0, nframes);
+		}
+	}
+	__atomic_store_n(&st->returned, st->returned + (uint32_t)r->n_ev, __ATOMIC_RELAXED);
+}
+
+// A chain return's event to a destination zmop: the zmop's channel (its own channel, as an active chain input gets
+// it; a zmop on all channels: as it is), its note and system filters (CC and program change pass, as from the UI
+// input), its note state; then its output. 0: dropped
+static int zmr_route(struct zmop_st * zmop, int izmop, int izmip, jack_midi_event_t * ev, uint8_t * translate) {
+	uint8_t b0 = ev->buffer[0];
+	*translate = !zmop->route_chans_all[izmip];
+	if (b0 >= 0xF8)
+		return 0;	// (real time: clock, start / stop are zynseq's)
+	if (b0 > SYSTEM_EXCLUSIVE)
+		return !(zmop->flags & FLAG_ZMOP_DROPSYS);
+	if (b0 == SYSTEM_EXCLUSIVE)
+		return !(zmop->flags & FLAG_ZMOP_DROPSYSEX);
+	uint8_t type = b0 >> 4, chan = b0 & 0x0F;
+	if (*translate) {
+		if ((zmop->flags & FLAG_ZMOP_CHAN_TRANSFILTER) && zmop->midi_chan >= 0) {
+			if (zmop->midi_chans[zmop->midi_chan] < 0)
+				return 0;
+			ev->buffer[0] = (b0 & 0xF0) | (zmop->midi_chan & 0x0F);
+		} else if (zmop->midi_chans[chan] == -1) {
+			return 0;
+		}
+	}
+	if ((zmop->flags & FLAG_ZMOP_DROPNOTE) && (type == NOTE_ON || type == NOTE_OFF))
+		return 0;
+	if (ev->size >= 3 && type == NOTE_ON && ev->buffer[2]) {
+		uint8_t k = ev->buffer[1] & 0x7F;
+		if (zmop->note_state[k] < 0xFF)
+			++zmop->note_state[k];
+	} else if (ev->size >= 2 && (type == NOTE_OFF || type == NOTE_ON)) {
+		uint8_t k = ev->buffer[1] & 0x7F;
+		if (zmop->note_state[k])
+			--zmop->note_state[k];
+	}
+	(void)izmop;
+	return 1;
+}
+
+static int zmr_process(jack_nframes_t nframes, void * arg) {
+	int stage = (int)(intptr_t)arg;
+	struct zmr_stage_st * st = zmr_stages + stage - 1;
+	jack_nframes_t frame0 = jack_last_frame_time(st->client);
+	jack_midi_clear_buffer(jack_port_get_buffer(st->sync_out, nframes));
+	// Which zmops are this stage's, which chain returns feed them
+	uint32_t dsts = 0, srcs = 0;
+	for (int iz = 0; iz < NUM_ZMOP_CHAINS; ++iz) {
+		void * buf = jack_port_get_buffer(st->out[iz], nframes);
+		jack_midi_clear_buffer(buf);
+		if (zmops[iz].stage != stage && !(zmr_queue[iz].n && zmr_queue[iz].stage == stage))
+			continue;
+		dsts |= 1u << iz;
+		for (int is = 0; is < NUM_ZMIP_CHAINS; ++is)
+			if (zmops[iz].route_from_zmips[ZMIP_CHAIN0 + is])
+				srcs |= 1u << is;
+	}
+	for (int is = 0; is < NUM_ZMIP_CHAINS; ++is) {
+		if (srcs & (1u << is))
+			zmr_read_return(st, stage, is, frame0, nframes);
+		else
+			st->ret[is].n_ev = 0;
+	}
+	for (int iz = 0; iz < NUM_ZMOP_CHAINS; ++iz) {
+		if (!(dsts & (1u << iz)))
+			continue;
+		struct zmop_st * zmop = zmops + iz;
+		zynring * ring = NULL;
+		if (zynring_has_reader(&out_rings[iz].hdr)) {
+			zynring_watchdog(&out_rings[iz].hdr);
+			if (zynring_has_reader(&out_rings[iz].hdr))
+				ring = &out_rings[iz].hdr;
+		}
+		void * jbuf = jack_port_connected(st->out[iz]) ? jack_port_get_buffer(st->out[iz], nframes) : NULL;
+		uint32_t qpos = 0, qn = zmr_queue[iz].stage == stage ? zmr_queue[iz].n : 0;
+		for (int is = 0; is < NUM_ZMIP_CHAINS; ++is)
+			st->ret[is].pos = 0;
+		// Merge the router's events and the chain returns' by frame (the router's first at a frame)
+		while (1) {
+			jack_nframes_t t = 0xFFFFFFFF;
+			int from = -2;
+			if (qpos < qn) {
+				t = zmr_queue[iz].ev[qpos].time;
+				from = -1;
+			}
+			for (int is = 0; is < NUM_ZMIP_CHAINS; ++is) {
+				struct zmr_return_st * r = st->ret + is;
+				if (!zmop->route_from_zmips[ZMIP_CHAIN0 + is] || r->pos >= r->n_ev)
+					continue;
+				if (r->ev[r->pos].ev.time < t) {
+					t = r->ev[r->pos].ev.time;
+					from = is;
+				}
+			}
+			if (from == -2)
+				break;
+			if (from == -1) {
+				zmr_qev * q = zmr_queue[iz].ev + qpos++;
+				jack_midi_event_t ev = {q->time, q->size, zmr_queue[iz].data + q->off};
+				zmop_push_event_tr(zmop, &ev, q->translate, ring, &q->src, iz, jbuf);
+				continue;
+			}
+			zmr_rev * e = st->ret[from].ev + st->ret[from].pos++;
+			uint8_t data[8];
+			jack_midi_data_t * orig = e->ev.buffer;
+			jack_midi_event_t ev = e->ev;
+			if (ev.size <= sizeof(data)) {
+				// (a copy: the channel is the destination's, other destinations get the event as it came)
+				memcpy(data, orig, ev.size);
+				ev.buffer = data;
+			}
+			int izmip = ZMIP_CHAIN0 + from;
+			uint8_t translate;
+			if (ev.buffer == orig && ev.buffer[0] < SYSTEM_EXCLUSIVE)
+				continue;	// (a long channel message can't be)
+			if (!zmr_route(zmop, iz, izmip, &ev, &translate))
+				continue;
+			ev_src_t src = {izmip, ev.buffer[0] < SYSTEM_EXCLUSIVE ? (uint8_t)(orig[0] & 0x0F) : ZYNRING_MIDI_NONE,
+							e->id, e->parent, (int8_t)active_chain, e->flags};
+			zmop_push_event_tr(zmop, &ev, translate, ring, &src, iz, jbuf);
+			zmop_midi_activity |= (1 << iz);
+		}
+	}
+	return 0;
+}
+
+// Open stage k's client (and the ones before it): its ports, the sync edge from the stage before
+static int zmr_stage_open(int stage) {
+	if (stage < 1 || stage > ZMR_MAX_STAGES)
+		return 0;
+	if (zmr_stages[stage - 1].client)
+		return 1;
+	if (stage > 1 && !zmr_stage_open(stage - 1))
+		return 0;
+	if (!jack_client)
+		return 0;
+	struct zmr_stage_st * st = zmr_stages + stage - 1;
+	char name[32], port[24];
+	snprintf(name, sizeof(name), "ZynMidiReturn%d", stage);
+	jack_client_t * c = jack_client_open(name, JackNoStartServer, 0);
+	if (!c) {
+		fprintf(stderr, "ZynMidiRouter: Error opening the return stage client %s.\n", name);
+		return 0;
+	}
+	st->sync_in = jack_port_register(c, "sync_in", JACK_DEFAULT_MIDI_TYPE, JackPortIsInput, 0);
+	st->sync_out = jack_port_register(c, "sync_out", JACK_DEFAULT_MIDI_TYPE, JackPortIsOutput, 0);
+	int ok = st->sync_in && st->sync_out;
+	for (int i = 0; ok && i < NUM_ZMOP_CHAINS; ++i) {
+		snprintf(port, sizeof(port), "ch%d_in", i);
+		st->ret[i].jport = jack_port_register(c, port, JACK_DEFAULT_MIDI_TYPE, JackPortIsInput, 0);
+		st->ret[i].ring = NULL;
+		st->ret[i].cursor = -1;
+		st->ret[i].n_notes = st->ret[i].n_ev = 0;
+		snprintf(port, sizeof(port), "ch%d_out", i);
+		st->out[i] = jack_port_register(c, port, JACK_DEFAULT_MIDI_TYPE, JackPortIsOutput, 0);
+		ok = st->ret[i].jport && st->out[i];
+	}
+	if (!ok || jack_set_process_callback(c, zmr_process, (void *)(intptr_t)stage) || jack_activate(c)) {
+		fprintf(stderr, "ZynMidiRouter: Error setting up the return stage client %s.\n", name);
+		jack_client_close(c);
+		memset(st, 0, sizeof(*st));
+		return 0;
+	}
+	st->client = c;
+	char src[64], dst[64];
+	if (stage == 1)
+		snprintf(src, sizeof(src), "%s", jack_port_name(sync_port));
+	else
+		snprintf(src, sizeof(src), "%s", jack_port_name(zmr_stages[stage - 2].sync_out));
+	snprintf(dst, sizeof(dst), "%s", jack_port_name(st->sync_in));
+	if (jack_connect(c, src, dst))
+		fprintf(stderr, "ZynMidiRouter: Can't connect %s to %s.\n", src, dst);
+	return 1;
+}
+
+static void zmr_stages_close() {
+	for (int k = ZMR_MAX_STAGES - 1; k >= 0; --k) {
+		struct zmr_stage_st * st = zmr_stages + k;
+		if (!st->client)
+			continue;
+		jack_deactivate(st->client);
+		jack_client_close(st->client);
+		for (int i = 0; i < NUM_ZMIP_CHAINS; ++i)
+			if (st->ret[i].ring)
+				zynring_unclaim(st->ret[i].ring, st->ret[i].cursor);
+		memset(st, 0, sizeof(*st));
+	}
+	for (int i = 0; i < NUM_ZMOP_CHAINS; ++i)
+		zmops[i].stage = 0;
+}
+
+int zmop_set_return_stage(int izmop, int stage) {
+	if (izmop < 0 || izmop >= NUM_ZMOP_CHAINS || stage < 0 || stage > ZMR_MAX_STAGES) {
+		fprintf(stderr, "ZynMidiRouter: Bad return stage %d for zmop %d.\n", stage, izmop);
+		return 0;
+	}
+	if (stage && !zmr_stage_open(stage))
+		return 0;
+	__atomic_store_n(&zmops[izmop].stage, (uint8_t)stage, __ATOMIC_RELEASE);
+	return 1;
+}
+
+int zmop_get_return_stage(int izmop) {
+	if (izmop < 0 || izmop >= NUM_ZMOP_CHAINS)
+		return -1;
+	return zmops[izmop].stage;
+}
+
+int zmip_set_chain_ring(int izmop, void * ring) {
+	if (izmop < 0 || izmop >= NUM_ZMIP_CHAINS)
+		return -1;
+	zynring * r = (zynring *)ring;
+	if (r && zynring_check(r, ZYNRING_VERSION, sizeof(zynring_midi)))
+		return -1;
+	__atomic_store_n(&zmr_ring_req[izmop], r, __ATOMIC_RELEASE);
+	return 0;
+}
+
+int zmr_get_stage_info(int stage, uint32_t * deferred, uint32_t * dropped, uint32_t * returned, uint32_t * paired,
+					   uint32_t * new_ids) {
+	if (stage < 1 || stage > ZMR_MAX_STAGES)
+		return 0;
+	struct zmr_stage_st * st = zmr_stages + stage - 1;
+	if (deferred) *deferred = __atomic_load_n(&st->deferred, __ATOMIC_RELAXED);
+	if (dropped) *dropped = __atomic_load_n(&st->dropped, __ATOMIC_RELAXED);
+	if (returned) *returned = __atomic_load_n(&st->returned, __ATOMIC_RELAXED);
+	if (paired) *paired = __atomic_load_n(&st->paired, __ATOMIC_RELAXED);
+	if (new_ids) *new_ids = __atomic_load_n(&st->new_ids, __ATOMIC_RELAXED);
+	return st->client != NULL;
+}
 
 void jack_connect_cb(jack_port_id_t a, jack_port_id_t b, int connect, void *arg) {
 	// Get number of connection of Output Ports
