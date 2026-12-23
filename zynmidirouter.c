@@ -2652,7 +2652,8 @@ static void zmr_read_return(struct zmr_stage_st * st, int stage, int isrc, jack_
 			e->ev.time = offset < 0 ? 0 : (jack_nframes_t)offset;
 			e->id = m->id;
 			e->parent = m->parent;
-			e->flags = m->flags & ZYNRING_MIDI_STANDIN;
+			// (its stand-in mark and the producer's REPLAY: an expander behind the destination reads them)
+			e->flags = m->flags & (ZYNRING_MIDI_STANDIN | ZYNRING_MIDI_REPLAY);
 			zmr_event_id(st, stage, isrc, r, e, frame0, nframes);
 		}
 		zynring_release(r->ring, r->cursor, i);

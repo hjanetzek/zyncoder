@@ -323,7 +323,8 @@ int zmip_get_step_ring_info(uint32_t* read, uint32_t* stale, uint32_t* resumed);
 // periods: a tool that delays). Notes the chain made (an LV2 MIDI tool's, e.g. an arpeggiator) get a new router id
 // (origin ZYNRING_ID_ROUTER) without a parent, flagged ZYNRING_MIDI_STANDIN. A note-off ends the oldest sounding
 // note of its channel and key. A producer that knows its notes' ids and parents (zynmod's ZM Arp) gives the
-// source chain's events by a ring (zmip_set_chain_ring): those are taken as they are.
+// source chain's events by a ring (zmip_set_chain_ring): those are taken as they are (ids, parents, the stand-in
+// and REPLAY flags: zynmod's ZM Arp, Anton's note ring).
 // The route: zmop_set_route_from(destination, zmip_get_chain_index(source), 1).
 #define ZMR_MAX_STAGES 4
 // A zmop's return stage: 0 the router (the default), 1..ZMR_MAX_STAGES (the stage's client is created then, and the
