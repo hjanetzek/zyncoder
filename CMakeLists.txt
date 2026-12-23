@@ -252,6 +252,11 @@ else ()
 
 endif()
 
+# zynmpe's MPE zones (an MPE device's zones learned from its MCM): mpe_zones.c / .h, a byte-identical copy of
+# zynthian-ui's zynlibs/zynmpe (its tests/native/zynmpe compare them)
+target_sources(zyncore PRIVATE mpe_zones.h mpe_zones.c)
+target_link_libraries(zyncore m)
+
 
 if (NOT ("$ENV{ZYNTHIAN_WIRING_LAYOUT}" STREQUAL "TOUCH_ONLY") AND NOT ("$ENV{ZYNTHIAN_WIRING_LAYOUT}" STREQUAL "DUMMIES") )
 	add_executable(zyncoder_test zyncoder_test.c)

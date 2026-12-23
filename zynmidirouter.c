@@ -136,9 +136,9 @@ static uint32_t seq_idx, seq_end;
 static uint32_t seq_ring_read, seq_ring_stale, seq_ring_resumed;
 
 // A channel of an MPE device's zone (its master or a member channel): the lower zone 0..lower_members, the upper
-// zone 15-upper_members..15
+// zone 15-upper_members..15 (mpe_zones.h)
 static inline int zmip_mpe_zone_chan(const struct zmip_st *zmip, uint8_t chan) {
-	return (zmip->mpe_lower && chan <= zmip->mpe_lower) || (zmip->mpe_upper && chan >= 15 - zmip->mpe_upper);
+	return mpe_zones_in_zone(&zmip->mpe, chan);
 }
 
 // Live input's note ids (origin ZYNRING_ID_ROUTER): the last one given (the process callback's counter), the notes
@@ -469,9 +469,7 @@ int zmip_init(int iz, char *name, uint32_t flags) {
 	zmips[iz].event_count = 0;
 	zmips[iz].flags = flags;
 	zmips[iz].ui_midi_chans = 0;
-	zmips[iz].mpe_lower = 0;
-	zmips[iz].mpe_upper = 0;
-	zmips[iz].mpe_auto = 0;
+	mpe_zones_init(&zmips[iz].mpe, MPE_MASTER_BEND_RANGE, MPE_MEMBER_BEND_RANGE);
 	memset(zmips[iz].last_ctrl_val, 0, 16 * 128);
 	memset(zmips[iz].cc_ui_only, 0, 16 * 128);
 	memset(zmips[iz].n_notes, 0, sizeof(zmips[iz].n_notes));
@@ -653,8 +651,7 @@ int zmip_set_mpe_zones(int iz, uint8_t lower_members, uint8_t upper_members) {
 		fprintf(stderr, "ZynMidiRouter: Bad MPE zones (%d, %d).\n", lower_members, upper_members);
 		return 0;
 	}
-	zmips[iz].mpe_lower = lower_members;
-	zmips[iz].mpe_upper = upper_members;
+	mpe_zones_set(&zmips[iz].mpe, lower_members, upper_members);
 	return 1;
 }
 
@@ -663,29 +660,14 @@ int zmip_set_mpe_auto(int iz, int on) {
 		fprintf(stderr, "ZynMidiRouter: Bad input port index (%d).\n", iz);
 		return 0;
 	}
-	zmips[iz].mpe_auto = on ? 1 : 0;
+	zmips[iz].mpe.learn = on ? 1 : 0;
 	return 1;
 }
 
 int zmip_get_mpe_auto(int iz) {
 	if (iz < 0 || iz >= MAX_NUM_ZMIPS)
 		return 0;
-	return zmips[iz].mpe_auto;
-}
-
-// An MCM from an input learning its zones (zmip_set_mpe_auto): RPN 6's value on channel 1 (lower) or 16 (upper)
-static void zmip_mpe_mcm(struct zmip_st * zmip, uint8_t chan, uint8_t members) {
-	if (members > 15)
-		members = 15;
-	if (chan == 0) {
-		zmip->mpe_lower = members;
-		if (zmip->mpe_upper && members + zmip->mpe_upper > 14)
-			zmip->mpe_upper = members >= 14 ? 0 : 14 - members;
-	} else {
-		zmip->mpe_upper = members;
-		if (zmip->mpe_lower && members + zmip->mpe_lower > 14)
-			zmip->mpe_lower = members >= 14 ? 0 : 14 - members;
-	}
+	return zmips[iz].mpe.learn;
 }
 
 int zmip_get_mpe_zones(int iz) {
@@ -693,7 +675,7 @@ int zmip_get_mpe_zones(int iz) {
 		fprintf(stderr, "ZynMidiRouter: Bad input port index (%d).\n", iz);
 		return 0;
 	}
-	return zmips[iz].mpe_lower | (zmips[iz].mpe_upper << 8);
+	return mpe_zones_get(&zmips[iz].mpe);
 }
 
 // MIDI chans reserved for UI
@@ -850,7 +832,7 @@ static uint32_t zmip_note_id(struct zmip_st * zmip, uint8_t type, uint8_t chan, 
 	case PITCH_BEND:
 	case CHAN_PRESS:
 		// (an MPE device's member channel: one note per channel)
-		if (*n && zmip_mpe_zone_chan(zmip, chan) && !(zmip->mpe_lower && chan == 0) && !(zmip->mpe_upper && chan == 15))
+		if (*n && mpe_zones_role(&zmip->mpe, chan) == MPE_ROLE_MEMBER)
 			return t[*n - 1].id;
 		return 0;
 	}
@@ -1065,12 +1047,12 @@ static void zmop_ring_push(zynring *ring, jack_midi_event_t *ev, const ev_src_t 
 	int izmip = src->izmip;
 	if (izmip >= 0 && izmip < MAX_NUM_ZMIPS) {
 		struct zmip_st *zmip = zmips + izmip;
-		if (zmip->mpe_lower || zmip->mpe_upper) {
+		if (zmip->mpe.zones) {
 			flags |= ZYNRING_MIDI_MPE;
 			uint8_t status = ev->buffer[0];
 			if (status < SYSTEM_EXCLUSIVE) {
 				uint8_t chan = status & 0x0F;
-				if ((zmip->mpe_lower && chan == 0) || (zmip->mpe_upper && chan == 15))
+				if (mpe_zones_role(&zmip->mpe, chan) == MPE_ROLE_MASTER)
 					flags |= ZYNRING_MIDI_MASTER;
 			}
 		}
@@ -2065,14 +2047,10 @@ int jack_process(jack_nframes_t nframes, void *arg) {
 			}
 		}
 
-		// An MPE device learning its zones: its MCM (RPN 0/6 on channel 1 or 16, then the data entry), before the master
-		// channel takes channel 1 or 16 (the RPN's CCs are kept here for that)
-		if (zmip->mpe_auto && event_type == CTRL_CHANGE && (event_chan == 0 || event_chan == 15)) {
-			if (event_num == 101 || event_num == 100)
-				zmip->last_ctrl_val[event_chan][event_num] = event_val;
-			else if (event_num == 6 && zmip->last_ctrl_val[event_chan][101] == 0 && zmip->last_ctrl_val[event_chan][100] == 6)
-				zmip_mpe_mcm(zmip, event_chan, event_val);
-		}
+		// An MPE device learning its zones: its MCM (RPN 0/6 on channel 1 or 16, then the data entry; an NRPN deselects),
+		// before the master channel takes channel 1 or 16 (zynmpe's mpe_zones keeps the RPN selection)
+		if (zmip->mpe.learn && event_type == CTRL_CHANGE && (event_chan == 0 || event_chan == 15))
+			mpe_zones_cc(&zmip->mpe, event_chan, event_num, event_val);
 
 		// Just after mapping: Capture for UI or ignore MASTER CHANNEL events. Not from an MPE device's zone:
 		// its channels are its notes' and its zone master's (a member or master channel dropped here would never

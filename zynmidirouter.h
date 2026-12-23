@@ -27,6 +27,8 @@
 #include <jack/midiport.h>
 #include <jack/ringbuffer.h>
 
+#include "mpe_zones.h"
+
 //-----------------------------------------------------------------------------
 // Library Initialization
 //-----------------------------------------------------------------------------
@@ -214,9 +216,10 @@ struct zmip_st {
 
 	uint8_t last_ctrl_val[16][128];			// Last CC value tracked for each CC x 16 chans
 	uint8_t cc_ui_only[16][128];			// CCs (chan x cc) captured for UI but not routed to zmops (0 = routed, 1 = UI only)
-	uint8_t mpe_lower;						// An MPE device: member channels of its lower zone (master channel 1), 0 for none
-	uint8_t mpe_upper;						// An MPE device: member channels of its upper zone (master channel 16), 0 for none
-	uint8_t mpe_auto;						// 1: its zones follow the device's MPE configuration messages (zmip_set_mpe_auto)
+	mpe_zones mpe;							// An MPE device's zones (zynmpe's mpe_zones, a copy of zynthian-ui's
+											// zynlibs/zynmpe: keep them the same): its lower and upper zone's member
+											// channels (0 for none), learn: they follow the device's MPE
+											// configuration messages (zmip_set_mpe_auto)
 
 	// The current event's note id and its parent, from a producer's ring (zynseq's seq ring for ZMIP_STEP:
 	// zmip_set_step_ring), 0 none; its bytes are copied to ring_buf (the event map rewrites them in place)
