@@ -333,6 +333,8 @@ int zmop_get_return_stage(int izmop);
 int zmip_set_chain_ring(int izmop, void* ring);
 // A stage's counters since init: events handed to it by the router (and the ones dropped, its queue full), chain
 // return events read, notes paired to their source's ids, new ids given. Returns 1 while the stage's client runs
+// A stage's JACK client (jack_client_t*, NULL while not open): diagnostics (its thread's CPU time)
+void* zmr_get_stage_client(int stage);
 int zmr_get_stage_info(int stage, uint32_t* deferred, uint32_t* dropped, uint32_t* returned, uint32_t* paired,
 					   uint32_t* new_ids);
 

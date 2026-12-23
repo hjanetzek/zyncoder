@@ -2909,6 +2909,10 @@ int zmip_set_chain_ring(int izmop, void * ring) {
 	return 0;
 }
 
+void* zmr_get_stage_client(int stage) {
+	return stage >= 1 && stage <= ZMR_MAX_STAGES ? (void *)zmr_stages[stage - 1].client : NULL;
+}
+
 int zmr_get_stage_info(int stage, uint32_t * deferred, uint32_t * dropped, uint32_t * returned, uint32_t * paired,
 					   uint32_t * new_ids) {
 	if (stage < 1 || stage > ZMR_MAX_STAGES)
