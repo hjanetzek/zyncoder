@@ -82,6 +82,11 @@ def lib_zyncore_init():
 	# zynseq's seq ring (ZMIP_STEP's events with their note ids): an address from zynseq getSeqRing()
 	lib_zyncore.zmip_set_step_ring.argtypes = [c_void_p]
 	lib_zyncore.zmip_get_step_ring_info.argtypes = [POINTER(c_uint32), POINTER(c_uint32), POINTER(c_uint32)]
+	# Chain returns (note ids Q8): a producer's ring of a chain's events (zynmod's ZM Arp), a stage's client and counters
+	lib_zyncore.zmip_set_chain_ring.argtypes = [c_int, c_void_p]
+	lib_zyncore.zmr_get_stage_client.restype = c_void_p
+	lib_zyncore.zmr_get_stage_client.argtypes = [c_int]
+	lib_zyncore.zmr_get_stage_info.argtypes = [c_int] + [POINTER(c_uint32)] * 5
 
 	#raise Exception("Failed to initialise zyncontrol", 1)
 	#raise Exception("Failed to initialise zynmidirouter", 2)
