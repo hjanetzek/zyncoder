@@ -2475,6 +2475,7 @@ typedef struct {
 	jack_midi_event_t ev;		// (buffer: into the port's buffer or ring_data)
 	uint32_t id, parent;
 	uint8_t flags;
+	uint8_t src_chan, src_key;	// (a ring record's: a UMP expression record keeps them)
 	uint8_t ring_data[8];
 } zmr_rev;
 struct zmr_return_st {
@@ -2652,9 +2653,13 @@ static void zmr_read_return(struct zmr_stage_st * st, int stage, int isrc, jack_
 			e->ev.time = offset < 0 ? 0 : (jack_nframes_t)offset;
 			e->id = m->id;
 			e->parent = m->parent;
-			// (its stand-in mark and the producer's REPLAY: an expander behind the destination reads them)
-			e->flags = m->flags & (ZYNRING_MIDI_STANDIN | ZYNRING_MIDI_REPLAY);
-			zmr_event_id(st, stage, isrc, r, e, frame0, nframes);
+			// (its stand-in mark and the producer's REPLAY: an expander behind the destination reads them; a note's
+			// expression record (N3, ZYNRING_MIDI_UMP): 8 bytes of UMP, no MIDI 1.0 message, by its id)
+			e->flags = m->flags & (ZYNRING_MIDI_STANDIN | ZYNRING_MIDI_REPLAY | ZYNRING_MIDI_UMP);
+			e->src_chan = m->src_chan;
+			e->src_key = m->src_key;
+			if (!(e->flags & ZYNRING_MIDI_UMP))
+				zmr_event_id(st, stage, isrc, r, e, frame0, nframes);
 		}
 		zynring_release(r->ring, r->cursor, i);
 	} else if (r->jport) {
@@ -2666,6 +2671,7 @@ static void zmr_read_return(struct zmr_stage_st * st, int stage, int isrc, jack_
 				continue;
 			e->id = e->parent = 0;
 			e->flags = 0;
+			e->src_chan = e->src_key = ZYNRING_MIDI_NONE;
 			++r->n_ev;
 			zmr_event_id(st, stage, isrc, r, e, frame0, nframes);
 		}
@@ -2773,7 +2779,28 @@ static int zmr_process(jack_nframes_t nframes, void * arg) {
 				continue;
 			}
 			zmr_rev * e = st->ret[from].ev + st->ret[from].pos++;
+			int izmip = ZMIP_CHAIN0 + from;
 			uint8_t data[8];
+			if (e->flags & ZYNRING_MIDI_UMP) {
+				// (N3: a note's expression record goes on as a record of its id, into the destination's ring only:
+				// its JACK port is MIDI 1.0; UMP word 0 isn't a status byte: no channel translation. The UMP's note
+				// number and src_key are the sounding key: the destination's transpose of the note, by its id)
+				if (ring && e->id && !(zmop->flags & FLAG_ZMOP_DROPNOTE) && e->ev.size == 8) {
+					memcpy(data, e->ev.buffer, 8);
+					int key = data[1] & 0x7F;
+					if (zmop->flags & FLAG_ZMOP_NOTERANGE) {
+						struct zmop_note_st * nt = zmop_note_find(zmop, e->id, (uint8_t)key, izmip);
+						key += nt ? nt->transpose : 0;
+					}
+					if (key >= 0 && key <= 0x7F) {
+						data[1] = (data[1] & 0x80) | (uint8_t)key;
+						ev_src_t src = {izmip, e->src_chan, e->id, e->parent, (int8_t)active_chain, e->flags};
+						jack_midi_event_t ev = {e->ev.time, 8, data};
+						zmop_ring_push(ring, &ev, &src, e->id, iz, (uint8_t)key, 0);
+					}
+				}
+				continue;
+			}
 			jack_midi_data_t * orig = e->ev.buffer;
 			jack_midi_event_t ev = e->ev;
 			if (ev.size <= sizeof(data)) {
@@ -2781,7 +2808,6 @@ static int zmr_process(jack_nframes_t nframes, void * arg) {
 				memcpy(data, orig, ev.size);
 				ev.buffer = data;
 			}
-			int izmip = ZMIP_CHAIN0 + from;
 			uint8_t translate;
 			if (ev.buffer == orig && ev.buffer[0] < SYSTEM_EXCLUSIVE)
 				continue;	// (a long channel message can't be)
